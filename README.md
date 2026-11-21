@@ -4,8 +4,7 @@
 
 ###### The fastest X11 wallpaper shader renderer.
 
-![](https://github.com/akai-hana/assets/blob/main/chrysanth-example.gif)
-
+![](https://github.com/akai-hana/assets/blob/d1593f11eafa6a76944396aae454130d3071923b/demos/chrysanth.gif)
 </div>
 
 ### Quick anchors
