@@ -85,6 +85,8 @@ xprop | grep -E "WM_CLASS|WM_NAME"
 ```
 
 `fullscreen_pause_exceptions` (`-k`) matches a window's `WM_CLASS` (either of its two strings), while `fullscreen_kill_compositor` (`-K`) matches either its `WM_CLASS` or its title (`WM_NAME`).
+
+`fullscreen_kill_compositor_borderless` (`-B`) is for games that run in borderless mode: a plain window sized to the screen, without `_NET_WM_STATE_FULLSCREEN` (osu!lazer's default). Such a window is treated as fullscreen when it fills at least 95% of the root, and the compositor is stopped exactly as with `-K`. This keeps maximized/tiled windows of other applications from triggering it.
 TODO: make it so that both accept wm_class and wm_name, no need for behavior distinction
 
 ## Benchmarks
