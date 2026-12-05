@@ -135,7 +135,9 @@ static double monoSec(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, 
 
 /* run a shell command in the background, never waited for (SIGCHLD is ignored) */
 static void spawn(const char *cmd) {
-    if (fork()) return;
+    pid_t pid = fork();
+    if (pid < 0) { warn("cannot start %s: %s", cmd, strerror(errno)); return; }
+    if (pid) return;
     sigprocmask(SIG_SETMASK, &origMask, NULL); /* a blocked mask and an ignored SIGCHLD both survive exec */
     signal(SIGCHLD, SIG_DFL);
     setsid(); /* a session and process group of its own: a Ctrl-C or terminal hangup meant for us must not take the compositor down too */
@@ -145,7 +147,10 @@ static void spawn(const char *cmd) {
        GLX_EXT_texture_from_pixmap, so it would exit at startup.  A compositor
        command that wants a specific GPU still sets DRI_PRIME itself. */
     unsetenv("DRI_PRIME");
+    /* it must not read our terminal or hold our stdout pipe open; stderr stays, so a compositor that fails at startup can say why */
+    if (!freopen("/dev/null", "r", stdin) || !freopen("/dev/null", "w", stdout)) { /* best effort */ }
     execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+    warn("cannot run %s: %s", cmd, strerror(errno));
     _exit(127);
 }
 
