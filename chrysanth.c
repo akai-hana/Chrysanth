@@ -693,11 +693,15 @@ static void setCompositor(bool stop) {
     bool wasAbsent = compAbsent;
     if (!stop) compAbsent = false;
     if (stop && !compKilled && !compAbsent) {
-        int n = compName[0] ? findProcs(compName, pids, ARRAY_LEN(pids)) : 0;
+        if (!compName[0]) { /* unknown: nothing can be stopped, and restarting would spawn a second compositor */
+            if (!told) warn("-K window is fullscreen, but the compositor's process name is unknown: nothing to stop (see -N)");
+            told = true;
+            return;
+        }
+        int n = findProcs(compName, pids, ARRAY_LEN(pids));
         if (!n) {
             compAbsent = true;
-            if (!told && compName[0]) warn("-K window is fullscreen, but no process named '%s' of yours is running: nothing to stop (is that the compositor's name? see -N)", compName);
-            if (!told && !compName[0]) warn("-K window is fullscreen, but the compositor's process name is unknown: nothing to stop (see -N)");
+            if (!told) warn("-K window is fullscreen, but no process named '%s' of yours is running: nothing to stop (is that the compositor's name? see -N)", compName);
             told = true;
             return;
         }
@@ -705,7 +709,7 @@ static void setCompositor(bool stop) {
         for (int i = 0; i < COMP_EXIT_TRIES && findProcs(compName, pids, 1); i++) poll(NULL, 0, COMP_EXIT_POLL_MS); /* a restart must not race its shutdown */
         compKilled = true;
         info("-K window is fullscreen, stopped %s", compName);
-    } else if (!stop && (compKilled || (wasAbsent && compositor))) {
+    } else if (!stop && (compKilled || (wasAbsent && compositor && compName[0]))) {
         compKilled = false;
         if (findProcs(compName, pids, 1)) { info("%s is running again, not restarting it", compName); return; }
         const char *cmd = compositor ? compositor : compProc ? compProc : "picom"; /* with no -C: the process -N names, else picom */
