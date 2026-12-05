@@ -592,13 +592,13 @@ static int fullscreenState(Window win) {
 
     /* the checks are ordered by cost in X round trips: most windows stop at the first, the -k/-K matching and the geometry come last */
     for (int i = 0, n = getProp(win, A[A_STATE], XA_ATOM, v); i < n; i++) fs |= v[i] == A[A_FULLSCREEN];
-    bool onKillList = matches(win, &killComp, true);
     bool onBorderlessKill = matches(win, &killCompBorderless, false); /* class only: a title can contain anything */
     /* Games in borderless mode (osu!lazer's default) size a plain window to the
        whole screen and never ask the WM for _NET_WM_STATE_FULLSCREEN.  Only the
        -B list opts into geometry-only detection; everything else still needs
        the EWMH state, so a maximized/tiled window cannot stop the compositor. */
     if (!fs && !onBorderlessKill) return FS_NO;
+    bool onKillList = matches(win, &killComp, true);
     if (getProp(win, A[A_OPACITY], XA_CARDINAL, v) == 1 && v[0] < OPACITY_OPAQUE) return FS_NO; /* reduced opacity: see-through */
     if (!onKillList && !onBorderlessKill && matches(win, &pauseExempt, false)) return FS_NO;
 
