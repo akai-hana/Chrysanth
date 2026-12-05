@@ -123,7 +123,7 @@ static int ino = -1;          /* inotify fd watching the shader's directory (-1:
 static const char *watchName; /* the shader's file name, without its directory */
 
 /* everything whose size depends on the screen resolution */
-static struct {
+static struct Surface {
     int w, h, rw, rh; /* root size, render size (root * scale) */
     bool announced;   /* the root properties already point at pm (see publish) */
     Pixmap pm;
@@ -294,6 +294,7 @@ static char *prepareFrag(const char *src, bool *toy, bool *channels) {
         "}\n";
 
     char *body = strdup(src), version[128] = "#version 330 core", *v = strstr(scan, "#version"); /* not one inside a comment */
+    if (!body) die("out of memory");
     if (v) { /* keep the author's version line; blank it in the body so line numbers still match */
         v = body + (v - scan);
         char *e = strchr(v, '\n');
@@ -430,7 +431,9 @@ static void reloadShader(void) {
 
 /* shader file watch */
 static void setupWatch(const char *path) {
-    char *dir = strdup(path), *slash = strrchr(dir, '/'); /* kept for good: watchName points into it */
+    char *dir = strdup(path);
+    if (!dir) die("out of memory");
+    char *slash = strrchr(dir, '/'); /* kept for good: watchName points into it */
     watchName = slash ? slash + 1 : dir;
     if (slash) *slash = 0;
     ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -455,7 +458,7 @@ static void drainWatch(void) {
 /* surface */
 /* the root-sized pixmap, wrapped as a GLX pixmap that GL renders into (made current here) */
 static void surfaceCreate(int w, int h) {
-    S = (typeof(S)){.w = w, .h = h};
+    S = (struct Surface){.w = w, .h = h};
     S.rw = (int)fmax(w * scale + 0.5, 1); /* a render size of at least 1 pixel */
     S.rh = (int)fmax(h * scale + 0.5, 1);
     S.pm = XCreatePixmap(d, root, w, h, wa.depth);
@@ -981,7 +984,9 @@ static char *clean(char *s, bool comment, bool unquote) {
 static char *expandHome(const char *p) { /* ~ and ~/... in the shader path */
     const char *home = getenv("HOME");
     char *out = NULL;
-    return p[0] == '~' && (p[1] == '/' || !p[1]) && home && asprintf(&out, "%s%s", home, p + 1) >= 0 ? out : strdup(p);
+    if (!(p[0] == '~' && (p[1] == '/' || !p[1]) && home && asprintf(&out, "%s%s", home, p + 1) >= 0)) out = strdup(p);
+    if (!out) die("out of memory");
+    return out;
 }
 
 /* Adds every non-empty item of the comma-separated list `val` (modified in place) to `l`. An item may be quoted with "" or '' to contain commas; the quotes are
