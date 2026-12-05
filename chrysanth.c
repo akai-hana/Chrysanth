@@ -188,11 +188,11 @@ static void openDisplay(void) {
     XInternAtoms(d, atomNames, A_COUNT, False, A);
 }
 
-/* copies the items of a 32-bit window property (at most MAX_PROP_ITEMS) into out[]; returns how many, 0 if absent */
+/* copies the items of a 32-bit window property of type `type` (at most MAX_PROP_ITEMS) into out[]; returns how many, 0 if absent or of another type */
 static int getProp(Window w, Atom a, Atom type, unsigned long out[MAX_PROP_ITEMS]) {
     Atom t; int fmt; unsigned long n = 0, left; unsigned char *p = NULL;
     if (XGetWindowProperty(d, w, a, 0, MAX_PROP_ITEMS, False, type, &t, &fmt, &n, &left, &p) != Success) return 0;
-    if (fmt == 32 && n) memcpy(out, p, n * sizeof *out); else n = 0;
+    if (fmt == 32 && t == type && n) memcpy(out, p, n * sizeof *out); else n = 0;
     if (p) XFree(p);
     return (int)n;
 }
