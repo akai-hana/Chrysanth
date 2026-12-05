@@ -992,15 +992,28 @@ static char *trim(char *s) { /* in place: drops blanks at both ends */
     return s;
 }
 
-/* Cleans up a value in place: trims it, with `comment` drops a trailing `# comment` (a # after a blank or a leading quoted part), then, with `unquote`, drops one
-   pair of matching "" or ''. List values keep their quotes: the comma separator may sit inside one. */
+/* Cleans up a value in place: trims it, with `comment` drops a trailing `# comment`, then, with `unquote`, drops one pair of matching "" or ''. List values keep
+   their quotes: the comma separator may sit inside one. A quote opens a quoted item only at the start of the value or just after a comma, so an apostrophe
+   inside an unquoted name is just a character; a # inside quotes is part of the value. */
 static char *clean(char *s, bool comment, bool unquote) {
     s = trim(s);
     if (comment) {
-        char *p = s, *q = (*s == '"' || *s == '\'') ? strchr(s + 1, *s) : NULL;
-        if (q) p = q + 1;
-        for (; *p; p++)
-            if (*p == '#' && (q || p == s || p[-1] == ' ' || p[-1] == '\t')) { *p = 0; break; }
+        bool itemStart = true, afterQuote = false;
+        for (char *p = s; *p;) {
+            if (itemStart && (*p == '"' || *p == '\'')) {
+                char *close = strchr(p + 1, *p);
+                if (!close) break; /* an unterminated quote runs to the end of the line */
+                p = close + 1;
+                itemStart = false;
+                afterQuote = true;
+                continue;
+            }
+            if (*p == '#' && (itemStart || afterQuote || p == s || p[-1] == ' ' || p[-1] == '\t')) { *p = 0; break; }
+            if (*p == ',') itemStart = true;
+            else if (*p != ' ' && *p != '\t') itemStart = false;
+            afterQuote = false;
+            p++;
+        }
         s = trim(s);
     }
     size_t n = strlen(s);

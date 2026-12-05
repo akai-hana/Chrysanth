@@ -31,6 +31,9 @@ expect_has "CLI quoted commas count" "$out" "window rules: 1 pause exceptions, 4
 out=$(run -c "$here/fixtures/single.conf"); code=$?
 expect_has "single quoted item stays one" "$out" "window rules: 0 pause exceptions, 1 kill compositor, 0 borderless kill"
 
+out=$(run -c "$here/fixtures/hashlist.conf"); code=$?
+expect_has "a # inside a later quoted item is not a comment" "$out" "window rules: 0 pause exceptions, 4 kill compositor, 0 borderless kill"
+
 out=$(run -c "$here/fixtures/unknown.conf"); code=$?
 expect_has "unknown key warns" "$out" "unknown key 'bogus'"
 
