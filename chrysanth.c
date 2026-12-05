@@ -1057,7 +1057,7 @@ static void loadConfig(const char *path, bool mustExist) {
     FILE *f = path ? fopen(path, "r") : NULL;
     if (!f && path && mustExist) die("%s: %s", path, strerror(errno));
     if (!f) return;
-    info("config: %s", path);
+    if (!getenv("CHRYSANTH_SKIP_CONFIG_LOG")) info("config: %s", path);
     const char *base = strrchr(path, '/'); /* the file's own name is what the messages quote: the start of a long path says nothing */
     base = base ? base + 1 : path;
     char *line = NULL; size_t cap = 0;
@@ -1148,13 +1148,18 @@ static void resolveShader(void) {
 /* The wrapper setting: re-execute ourselves as `env <wrapper> <this binary> <same args>`, so things like DRI_PRIME=1 (or prime-run, nice -n 10, ...) are in place
    before any GL/X work happens. CHRYSANTH_WRAPPED marks the second run, which skips this (it reads the same config and would otherwise loop). */
 static void applyWrapper(int argc, char **argv) {
-    if (getenv("CHRYSANTH_WRAPPED")) { unsetenv("CHRYSANTH_WRAPPED"); return; } /* not inherited by the compositor or anything else we start */
+    if (getenv("CHRYSANTH_WRAPPED")) { /* the wrapper's second run: the config was already read and announced by the first */
+        unsetenv("CHRYSANTH_WRAPPED");
+        unsetenv("CHRYSANTH_SKIP_CONFIG_LOG");
+        return;
+    }
     if (!wrapCmd) return;
     char exe[EXE_PATH_MAX], *script = NULL;
     if (exePath(exe, sizeof exe) <= 0 || asprintf(&script, "exec env %s \"$@\"", wrapCmd) < 0) die("cannot apply wrapper");
     argv[0] = exe;
     info("wrapper: env %s", wrapCmd);
     setenv("CHRYSANTH_WRAPPED", "1", 1);
+    setenv("CHRYSANTH_SKIP_CONFIG_LOG", "1", 1); /* the second run re-reads the same config: don't announce it twice */
     /* sh -c script sh exe args...: "$@" is exe plus the original arguments */
     char *nv[argc + 5];
     nv[0] = "sh"; nv[1] = "-c"; nv[2] = script; nv[3] = "sh";
