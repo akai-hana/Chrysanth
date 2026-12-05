@@ -1238,9 +1238,9 @@ int main(int argc, char **argv) {
         /* not due yet: sleep, but wake for events and reloads */
         if (now < nextT) { waitEvents(nextT); continue; }
 
-        double period = 1.0 / fps, dt = lastNow < 0 ? period : now - lastNow;
-        dt = fmin(dt, fmax(STALL_MIN_SEC, STALL_PERIODS * period)); /* after a stall the animation goes on, it doesn't jump */
-        shaderT += dt * speed;
+        double period = 1.0 / fps, real = lastNow < 0 ? period : now - lastNow;
+        double dt = fmin(real, fmax(STALL_MIN_SEC, STALL_PERIODS * period)); /* after a stall the animation goes on, it doesn't jump */
+        if (lastNow >= 0) shaderT += dt * speed; /* the first frame, and the first after a pause, must not advance time */
         if (wrapSec > 0 && fabs(shaderT) >= wrapSec) shaderT = fmod(shaderT, wrapSec); /* -T: keeps the float uniform fine-grained on a wallpaper that runs for weeks */
         lastNow = now;
         renderFrame(shaderT, dt, frameNo++);
