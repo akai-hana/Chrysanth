@@ -222,7 +222,7 @@ static const char *fullscreenVert =
     "}\n";
 
 /* The uniforms we know about. `name`: the Shadertoy name (declared for Shadertoy shaders that lack it); `alias`: the name plain shaders use instead (looked up first). */
-enum { U_TIME, U_RES, U_DELTA, U_FRAME, U_DATE, U_MOUSE, U_COUNT };
+enum { U_TIME, U_RES, U_DELTA, U_FRAME, U_DATE, U_MOUSE, U_FRAMERATE, U_SAMPLERATE, U_COUNT };
 static const struct { const char *name, *alias, *type; } uniDefs[U_COUNT] = {
     [U_TIME]  = {"iTime",       "time",       "float"},
     [U_RES]   = {"iResolution", "resolution", "vec3"},
@@ -230,6 +230,8 @@ static const struct { const char *name, *alias, *type; } uniDefs[U_COUNT] = {
     [U_FRAME] = {"iFrame",      NULL,         "int"},
     [U_DATE]  = {"iDate",       NULL,         "vec4"},
     [U_MOUSE] = {"iMouse",      NULL,         "vec4"},
+    [U_FRAMERATE]  = {"iFrameRate",  NULL,    "float"},
+    [U_SAMPLERATE] = {"iSampleRate", NULL,    "float"},
 };
 static struct { GLint loc; GLenum type; } U[U_COUNT]; /* location (-1: unused) and GLSL type in the current program */
 
@@ -396,6 +398,8 @@ static void bindUniforms(void) {
         }
     }
     setResolution();
+    if (U[U_FRAMERATE].loc >= 0) glUniform1f(U[U_FRAMERATE].loc, (float)fps);
+    if (U[U_SAMPLERATE].loc >= 0) glUniform1f(U[U_SAMPLERATE].loc, 44100.0f); /* Shadertoy's default audio sample rate */
     if (U[U_MOUSE].loc >= 0) glUniform4f(U[U_MOUSE].loc, 0, 0, 0, 0);
 }
 
