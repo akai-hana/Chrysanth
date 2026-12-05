@@ -612,7 +612,37 @@ static int fullscreenState(Window win) {
 }
 
 /* compositor */
-/* up to `max` pids of this user's live processes whose name is `name`, from /proc/<pid>/stat ("pid (comm) S ..."):
+/* Splits an X display name into its address and screen number (a missing screen is 0): ":0" and ":0.0" name the same one. */
+static bool displayParts(const char *s, char *addr, size_t size, int *screen) {
+    const char *colon = strrchr(s, ':');
+    if (!colon) return false;
+    *screen = 0;
+    size_t n = strlen(s);
+    const char *dot = strrchr(colon, '.');
+    if (dot && dot[1] && strspn(dot + 1, "0123456789") == strlen(dot + 1)) { *screen = atoi(dot + 1); n = (size_t)(dot - s); }
+    snprintf(addr, size, "%.*s", (int)n, s);
+    return true;
+}
+
+/* true if `pid` runs on the display we are connected to: a compositor of the same user on another X server must not be stopped or mistaken for ours */
+static bool sameDisplay(pid_t pid) {
+    char path[64], buf[8192], ours[256], theirs[256];
+    int ourScreen, theirScreen;
+    if (!displayParts(DisplayString(d), ours, sizeof ours, &ourScreen)) return false;
+    snprintf(path, sizeof path, "/proc/%d/environ", (int)pid);
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    for (const char *p = buf; p < buf + n; p += strlen(p) + 1)
+        if (!strncmp(p, "DISPLAY=", 8) && displayParts(p + 8, theirs, sizeof theirs, &theirScreen) &&
+            !strcmp(ours, theirs) && ourScreen == theirScreen)
+            return true;
+    return false;
+}
+
+/* up to `max` pids of this user's live processes on our display whose name is `name`, from /proc/<pid>/stat ("pid (comm) S ..."):
    zombies don't count. Done here instead of pgrep/pkill, so that we know synchronously what was running. */
 static int findProcs(const char *name, pid_t *pids, int max) {
     DIR *dir = opendir("/proc"); int n = 0;
@@ -624,7 +654,7 @@ static int findProcs(const char *name, pid_t *pids, int max) {
         snprintf(path, sizeof path, "/proc/%s/stat", e->d_name);
         FILE *f = fopen(path, "r");
         if (f && fgets(line, sizeof line, f) && (lp = strchr(line, '(')) && (rp = strrchr(lp, ')')) && rp[1] == ' ' && rp[2] != 'Z' &&
-            (size_t)(rp - lp - 1) == strlen(name) && !memcmp(lp + 1, name, strlen(name)))
+            (size_t)(rp - lp - 1) == strlen(name) && !memcmp(lp + 1, name, strlen(name)) && sameDisplay((pid_t)atoi(e->d_name)))
             pids[n++] = (pid_t)atoi(e->d_name);
         if (f) fclose(f);
     }
