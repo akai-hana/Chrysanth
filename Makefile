@@ -7,7 +7,7 @@ BINDIR ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share/chrysanth
 CONFIG_DIR ?= $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/chrysanth
 
-.PHONY: all clean install install-config uninstall
+.PHONY: all clean install install-config uninstall test
 
 all: chrysanth
 
@@ -26,3 +26,6 @@ install-config:
 
 uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/chrysanth" "$(DESTDIR)$(DATADIR)/chrysanth.conf"
+
+test: chrysanth
+	sh tests/smoke.sh

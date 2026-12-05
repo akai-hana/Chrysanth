@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libx11-dev libxrandr-dev libxext-dev libxss-dev libgl1-mesa-dev xvfb
+      - name: Build
+        run: make
+      - name: Test
+        run: |
+          Xvfb :99 -screen 0 640x480x24 +extension GLX +extension RANDR &
+          sleep 1
+          DISPLAY=:99 make test
