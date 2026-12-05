@@ -87,14 +87,14 @@ static sigset_t origMask;        /* the signal mask we started with: children ge
 static int xerrors;              /* X protocol errors seen so far (counted, never fatal) */
 static bool xerrQuiet;           /* they are expected right now (context probing): counted, not printed */
 
-static const char *shaderPath, *compositor, *wrapCmd; /* shaderPath: -f, a shader file or a directory of them; wrapCmd: -W, chrysanth re-executes itself under it */
+static char *shaderPath, *compositor, *wrapCmd; /* shaderPath: -f, a shader file or a directory of them; wrapCmd: -W, chrysanth re-executes itself under it */
 static const char *fragFile; /* the shader file actually loaded: the candidate that compiled (see resolveShader), reloaded and watched */
 static double speed = 1.0, scale = 1.0, fps = 30.0; /* doubles, so that no setting can overflow a float on its way in (see checkSettings for the ranges) */
 static double wrapSec; /* -T: shader time goes back to 0 after this many seconds; 0: it never does */
 static StrList pauseExempt; /* -k fullscreen_pause_exceptions: WM_CLASS names whose fullscreen windows are see-through */
 static StrList killComp; /* -K fullscreen_kill_compositor: WM_CLASS names; while one is fullscreen, the compositor is stopped */
 static StrList killCompBorderless; /* -B fullscreen_kill_compositor_borderless: windows that count as fullscreen from geometry alone (games in borderless mode) */
-static const char *compProc; /* -N: the compositor's process name, when it cannot be guessed from -C */
+static char *compProc; /* -N: the compositor's process name, when it cannot be guessed from -C */
 static char compName[64] = "picom"; /* the process name -K stops and the already-running check looks for: -N, else guessed from -C (see initCompName); empty: unknown, both are off */
 static bool compAbsent, compKilled; /* -K window up but no compositor running (nothing to restart) / we stopped it and owe it a restart */
 
@@ -1016,7 +1016,7 @@ static void setOption(int opt, char *val, const char *what) {
     free(settingSrc[opt]);
     settingSrc[opt] = strdup(what);
     switch (opt) {
-    case 'f': shaderPath = expandHome(val); break;
+    case 'f': free(shaderPath); shaderPath = expandHome(val); break;
     case 's': speed = parseNum(val, what); break;
     case 'r': scale = parseNum(val, what); break;
     case 'F': fps = parseNum(val, what); break;
@@ -1025,9 +1025,9 @@ static void setOption(int opt, char *val, const char *what) {
     case 'k': addCsv(&pauseExempt, val); break;
     case 'K': addCsv(&killComp, val); break;
     case 'B': addCsv(&killCompBorderless, val); break;
-    case 'C': compositor = strdup(val); break;
-    case 'N': compProc = strdup(val); break;
-    case 'W': wrapCmd = strdup(val); break;
+    case 'C': free(compositor); compositor = strdup(val); break;
+    case 'N': free(compProc); compProc = strdup(val); break;
+    case 'W': free(wrapCmd); wrapCmd = strdup(val); break;
     }
 }
 
