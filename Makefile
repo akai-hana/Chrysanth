@@ -1,5 +1,5 @@
 CC ?= cc
-CFLAGS ?= -O3 -flto -Wall -Wextra
+CFLAGS ?= -O3 -flto -Wall -Wextra -std=c11
 LDLIBS = -lX11 -lXrandr -lXext -lXss -lGL -lm
 
 PREFIX ?= /usr/local
