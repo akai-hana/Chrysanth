@@ -300,6 +300,18 @@ static char *prepareFrag(const char *src, bool *toy, bool *channels) {
     FILE *m = open_memstream(&out, &outLen);
     if (!m) die("out of memory");
     fprintf(m, "%s\n", version);
+    /* #extension directives must precede every declaration, so hoist them above the injected uniforms (a Shadertoy shader may have one); blanking them in
+       the body keeps every line number intact. */
+    for (char *line = scan; *line;) {
+        char *nl = strchr(line, '\n'), *p = line + strspn(line, " \t");
+        size_t n = nl ? (size_t)(nl - line) : strlen(line);
+        if (!strncmp(p, "#extension", 10) && (p[10] == ' ' || p[10] == '\t' || p[10] == '\0' || p[10] == '\r')) {
+            fwrite(line, 1, n, m);
+            fputc('\n', m);
+            memset(body + (line - scan), ' ', n);
+        }
+        line = nl ? nl + 1 : line + n;
+    }
     for (int i = 0; i < U_COUNT; i++)
         if (!declares(scan, uniDefs[i].name)) fprintf(m, "uniform %s %s;\n", uniDefs[i].type, uniDefs[i].name);
     fprintf(m, "#line 1\n%s%s", body, tail);
