@@ -889,10 +889,11 @@ static GLXContext makeContext(GLXFBConfig cfg) {
 /* GLX config choice */
 static int cfgAttr(GLXFBConfig c, int attr) { int v = 0; glXGetFBConfigAttrib(d, c, attr, &v); return v; }
 
-/* Picks the pixmap-capable, non-multisampled config of the root's depth with the best score: 4 * single-buffered + 2 * no depth/stencil + (same visual as the root).
-   Double-buffered configs are drawn to the front buffer. Fills fbcfg and fbDbl; dies if there is none. */
+/* Picks the pixmap-capable, non-multisampled config of the root's depth with the best score: 4 * single-buffered + 2 * no depth/stencil + (same visual as the root),
+   and avoids GLX_SLOW_CONFIG / GLX_NON_CONFORMANT_CONFIG unless nothing else fits. Double-buffered configs are drawn to the front buffer. Fills fbcfg and fbDbl;
+   dies if there is none. */
 static void pickConfig(VisualID rootVisual) {
-    int n = 0, best = -1;
+    int n = 0, best = -1000;
     GLXFBConfig *all = glXGetFBConfigs(d, DefaultScreen(d), &n);
     for (int i = 0; all && i < n; i++) {
         GLXFBConfig c = all[i];
@@ -901,6 +902,8 @@ static void pickConfig(VisualID rootVisual) {
         bool fits = vi && vi->depth == wa.depth, isRoot = fits && vi->visualid == rootVisual;
         if (vi) XFree(vi);
         int score = 4 * !cfgAttr(c, GLX_DOUBLEBUFFER) + 2 * (!cfgAttr(c, GLX_DEPTH_SIZE) && !cfgAttr(c, GLX_STENCIL_SIZE)) + isRoot;
+        int caveat = cfgAttr(c, GLX_CONFIG_CAVEAT);
+        if (caveat == GLX_SLOW_CONFIG || caveat == GLX_NON_CONFORMANT_CONFIG) score -= 100;
         if (fits && score > best) { best = score; fbcfg = c; }
     }
     if (all) XFree(all);
