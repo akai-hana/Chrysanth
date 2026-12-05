@@ -657,7 +657,8 @@ static bool displayParts(const char *s, char *addr, size_t size, int *screen) {
 static bool sameDisplay(pid_t pid) {
     char path[64], buf[8192], ours[256], theirs[256];
     int ourScreen, theirScreen;
-    if (!displayParts(DisplayString(d), ours, sizeof ours, &ourScreen)) return false;
+    const char *display = DisplayString(d);
+    if (!display || !displayParts(display, ours, sizeof ours, &ourScreen)) return false;
     snprintf(path, sizeof path, "/proc/%d/environ", (int)pid);
     FILE *f = fopen(path, "rb");
     if (!f) return false;
