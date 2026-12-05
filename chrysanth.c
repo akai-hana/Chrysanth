@@ -924,8 +924,9 @@ static char *trim(char *s) { /* in place: drops blanks at both ends */
     return s;
 }
 
-/* Cleans up a value in place: trims it, with `comment` drops a trailing `# comment` (a # after a blank or a leading quoted part), then drops one pair of matching "" or ''. */
-static char *clean(char *s, bool comment) {
+/* Cleans up a value in place: trims it, with `comment` drops a trailing `# comment` (a # after a blank or a leading quoted part), then, with `unquote`, drops one
+   pair of matching "" or ''. List values keep their quotes: the comma separator may sit inside one. */
+static char *clean(char *s, bool comment, bool unquote) {
     s = trim(s);
     if (comment) {
         char *p = s, *q = (*s == '"' || *s == '\'') ? strchr(s + 1, *s) : NULL;
@@ -935,7 +936,7 @@ static char *clean(char *s, bool comment) {
         s = trim(s);
     }
     size_t n = strlen(s);
-    if (n >= 2 && (s[0] == '"' || s[0] == '\'') && s[n - 1] == s[0]) { s[n - 1] = 0; s++; }
+    if (unquote && n >= 2 && (s[0] == '"' || s[0] == '\'') && s[n - 1] == s[0]) { s[n - 1] = 0; s++; }
     return s;
 }
 static char *expandHome(const char *p) { /* ~ and ~/... in the shader path */
@@ -944,10 +945,31 @@ static char *expandHome(const char *p) { /* ~ and ~/... in the shader path */
     return p[0] == '~' && (p[1] == '/' || !p[1]) && home && asprintf(&out, "%s%s", home, p + 1) >= 0 ? out : strdup(p);
 }
 
-/* adds every non-empty item of the comma-separated list `val` (modified in place) to `l` */
+/* Adds every non-empty item of the comma-separated list `val` (modified in place) to `l`. An item may be quoted with "" or '' to contain commas; the quotes are
+   stripped. */
 static void addCsv(StrList *l, char *val) {
-    for (char *tok = strtok(val, ","); tok; tok = strtok(NULL, ","))
-        if (*(tok = clean(tok, false))) listAdd(l, strdup(tok));
+    char *p = val;
+    while (*p) {
+        p += strspn(p, " \t,"); /* leading blanks, and empty items */
+        if (!*p) break;
+        char quote = (*p == '"' || *p == '\'') ? *p++ : 0;
+        char *start = p, *end;
+        if (quote) {
+            char *close = strchr(p, quote);
+            end = close ? close : p + strlen(p);
+            p = close ? close + 1 : end;
+        } else {
+            char *comma = strchr(p, ',');
+            end = comma ? comma : p + strlen(p);
+            p = end;
+        }
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--; /* trailing blanks */
+        char *tok = strndup(start, (size_t)(end - start));
+        if (!tok) die("out of memory");
+        if (*tok) listAdd(l, tok); else free(tok);
+        while (*p && *p != ',') p++; /* anything between a closing quote and the comma */
+        if (*p == ',') p++;
+    }
 }
 
 /* The only place settings are interpreted, from the config file or the command line (`opt` is the option letter). `val` may be modified; `what` names the setting in errors. */
@@ -993,12 +1015,14 @@ static void loadConfig(const char *path, bool mustExist) {
         if (!*s || *s == '#' || *s == ';') continue;
         if (!eq) { warn("%s:%d: expected key = value", path, ln); continue; }
         *eq = 0;
-        char *key = trim(s), *val = clean(eq + 1, true), what[64];
-        if (!*val) { warn("%s:%d: empty value for '%s'", path, ln, key); continue; }
+        char *key = trim(s), what[64];
         int opt = 0;
         for (int i = 0; i < ARRAY_LEN(options); i++)
             if (options[i].key && !strcmp(key, options[i].key)) opt = options[i].opt;
         if (!opt) { warn("%s:%d: unknown key '%s'", path, ln, key); continue; }
+        bool list = opt == 'k' || opt == 'K' || opt == 'B';
+        char *val = clean(eq + 1, true, !list); /* a list keeps its quotes: a comma may be inside them */
+        if (!*val) { warn("%s:%d: empty value for '%s'", path, ln, key); continue; }
         snprintf(what, sizeof what, "%.40s in %.15s", key, base);
         setOption(opt, val, what);
     }
