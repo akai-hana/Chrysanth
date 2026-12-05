@@ -42,15 +42,12 @@ Also thanks to this, Chrysanth is compatible with any compositing done, since pi
 git clone https://github.com/akai-hana/Chrysanth
 cd Chrysanth
 
-# Install
-make
-make install # optional. installs the binary to /usr/local/bin
-
-# optional: put the config file where Chrysanth looks for it (see Config)
-mkdir -p ~/.config/chrysanth && cp chrysanth.conf ~/.config/chrysanth/
+# Install (optional)
+make                          # builds ./chrysanth
+make install                  # binary to /usr/local/bin, example config to /usr/local/share/chrysanth
+make install PREFIX=~/.local  # the same without root
+make install-config           # config to ~/.config/chrysanth/ (set `shader` there)
 ```
-
-#TODO: make `make install` mkdir ~/.config/chrysanth and install the config file there.
 
 ## Usage
 
