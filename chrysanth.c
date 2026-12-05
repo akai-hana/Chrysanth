@@ -116,7 +116,9 @@ static bool hasRandr, dirtyFs = true, dirtyScreen, fsPaused;
 static bool hasDpms, blanked; /* DPMS is usable / the monitor is blanked (standby, suspend, off) */
 static int ssEvBase;          /* the first event number of the MIT-SCREEN-SAVER extension */
 static bool hasSaver, saverOn; /* it is usable / the X screensaver is on: the idle timeout (xset s) has struck, which is also what xss-lock hears and locks the screen on */
-static double nextDpmsT, nextT; /* monoSec() time of the next DPMS check / at which the next frame is due */
+static double nextDpmsT, nextCompCheck, nextT; /* monoSec() time of the next DPMS / compositor check / at which the next frame is due */
+static Atom aCM;          /* _NET_WM_CM_Sn: the selection an EWMH compositor owns while it is running */
+static bool composited;   /* ... and whether it currently has an owner */
 static unsigned prog;    /* the current shader program */
 static StrList cands;    /* shader files to try, in order */
 static int ino = -1;          /* inotify fd watching the shader's directory (-1: no reload on save) */
@@ -191,6 +193,9 @@ static void openDisplay(void) {
     XSetErrorHandler(onXError); /* windows vanish mid-query, GLX probing may fail: none of it is fatal */
     root = DefaultRootWindow(d);
     XInternAtoms(d, atomNames, A_COUNT, False, A);
+    char cm[32];
+    snprintf(cm, sizeof cm, "_NET_WM_CM_S%d", DefaultScreen(d)); /* the compositor selection: one name per screen */
+    aCM = XInternAtom(d, cm, False);
 }
 
 /* copies the items of a 32-bit window property of type `type` (at most MAX_PROP_ITEMS) into out[]; returns how many, 0 if absent or of another type */
@@ -514,13 +519,23 @@ static void setPmapProp(Atom prop, Pixmap pm) {
     XChangeProperty(d, root, prop, XA_PIXMAP, 32, PropModeReplace, (unsigned char *)&pm, 1);
 }
 
+/* Is an EWMH compositor (picom, ...) painting the screen? If so, the root window's own contents are hidden: rewriting _XROOTPMAP_ID makes the compositor
+   repaint, so the per-frame XClearWindow (a full-screen copy in the X server) is unnecessary. Checked once a second, since the owner can change at any time. */
+static void updateComposited(double now) {
+    if (now < nextCompCheck) return;
+    nextCompCheck = now + 1.0;
+    bool was = composited;
+    composited = aCM && XGetSelectionOwner(d, aCM) != None;
+    if (composited != was) info("compositor %s: %s the root every frame", composited ? "detected" : "gone", composited ? "not clearing" : "clearing");
+}
+
 /* Make the frame visible. _XROOTPMAP_ID is rewritten every frame on purpose: GL rendering raises no damage event for picom, but a PropertyNotify on it
    makes picom repaint the root, even when the value is identical. ESETROOT_PMAP_ID only has to exist and match (takeOverRoot checks it), so it is written
    once per surface, with the background pixmap, which also only changes when the surface is recreated. */
 static void publish(void) {
     if (!S.announced) { XSetWindowBackgroundPixmap(d, root, S.pm); setPmapProp(A[A_ESETPMAP], S.pm); S.announced = true; }
     setPmapProp(A[A_ROOTPMAP], S.pm);
-    XClearWindow(d, root);
+    if (!composited) XClearWindow(d, root); /* without a compositor, this is what puts the new frame on screen */
     XFlush(d);
 }
 
@@ -732,6 +747,7 @@ static void initCompName(void) {
 static void setCompositor(bool stop) {
     static bool told; /* the "nothing to stop" notice is given once, not at every -K window */
     pid_t pids[16];
+    nextCompCheck = 0; /* the selection owner is about to change: look again on the next frame */
     bool wasAbsent = compAbsent;
     if (!stop) compAbsent = false;
     if (stop && !compKilled && !compAbsent) {
@@ -1248,6 +1264,7 @@ int main(int argc, char **argv) {
 
         double now = monoSec();
         updateBlanked(now);
+        updateComposited(now);
         /* paused: block until an X event, a file change or a signal (blank: also the next DPMS check); the first frame after is due at once */
         if (fsPaused || saverOn || blanked) { lastNow = -1; nextT = 0; waitEvents(fsPaused || saverOn ? -1 : nextDpmsT); continue; }
         /* not due yet: sleep, but wake for events and reloads */
