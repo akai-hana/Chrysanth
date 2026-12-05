@@ -70,9 +70,9 @@ This makes re-exec-ing a safe way to switch shaders.
 
 ## Config
 
-An example config file is provided with all options commented.
+An example config file is provided; it is a working setup you can copy and edit.
 
-Chrysanth looks for `chrysanth.conf` in `~/.config/chrysanth/`, or next to the binary, so a cloned repo can be self-contained.
+Chrysanth looks for `chrysanth.conf` in `~/.config/chrysanth/`, or next to the binary, so a cloned repo can be self-contained. Relative shader paths in the config are resolved against the config file's directory; paths given on the command line are relative to the current directory.
 
 You can also specify one through CLI (`chrysanth -c file.conf`).
 

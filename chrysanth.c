@@ -1075,6 +1075,16 @@ static void loadConfig(const char *path, bool mustExist) {
         char *val = clean(eq + 1, true, !list); /* a list keeps its quotes: a comma may be inside them */
         if (!*val) { warn("%s:%d: empty value for '%s'", path, ln, key); continue; }
         snprintf(what, sizeof what, "%.40s in %.15s", key, base);
+        if (opt == 'f' && val[0] != '/' && val[0] != '~') { /* a relative shader path is relative to the config file: a checkout works from any cwd */
+            const char *slash = strrchr(path, '/');
+            if (slash) {
+                char *abs = NULL;
+                if (asprintf(&abs, "%.*s/%s", (int)(slash - path), path, val) < 0) die("out of memory");
+                setOption(opt, abs, what);
+                free(abs);
+                continue;
+            }
+        }
         setOption(opt, val, what);
     }
     free(line);
