@@ -336,7 +336,7 @@ static char *prepareFrag(const char *src, bool *toy, bool *channels) {
 
 /* true if shader (or, with isProg, program) `obj` compiled (linked); otherwise prints its log */
 static bool buildOk(unsigned obj, bool isProg, const char *what) {
-    int ok; char msg[4096];
+    int ok = 0; char msg[4096] = "";
     (isProg ? glGetProgramiv : glGetShaderiv)(obj, isProg ? GL_LINK_STATUS : GL_COMPILE_STATUS, &ok);
     if (!ok) {
         (isProg ? glGetProgramInfoLog : glGetShaderInfoLog)(obj, sizeof msg, NULL, msg);
@@ -442,8 +442,9 @@ static void reloadShader(void) {
 static void setupWatch(const char *path) {
     char *dir = strdup(path);
     if (!dir) die("out of memory");
-    char *slash = strrchr(dir, '/'); /* kept for good: watchName points into it */
-    watchName = slash ? slash + 1 : dir;
+    char *slash = strrchr(dir, '/');
+    watchName = strdup(slash ? slash + 1 : dir);
+    if (!watchName) die("out of memory");
     if (slash) *slash = 0;
     ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     /* watch the directory: editors usually replace the file instead of rewriting it */
@@ -452,6 +453,7 @@ static void setupWatch(const char *path) {
         if (ino >= 0) close(ino);
         ino = -1;
     }
+    free(dir);
 }
 
 static void drainWatch(void) {
@@ -1172,14 +1174,15 @@ static void applyWrapper(int argc, char **argv) {
     if (!wrapCmd) return;
     char exe[EXE_PATH_MAX], *script = NULL;
     if (exePath(exe, sizeof exe) <= 0 || asprintf(&script, "exec env %s \"$@\"", wrapCmd) < 0) die("cannot apply wrapper");
-    argv[0] = exe;
     info("wrapper: env %s", wrapCmd);
     setenv("CHRYSANTH_WRAPPED", "1", 1);
     setenv("CHRYSANTH_SKIP_CONFIG_LOG", "1", 1); /* the second run re-reads the same config: don't announce it twice */
     /* sh -c script sh exe args...: "$@" is exe plus the original arguments */
-    char *nv[argc + 5];
-    nv[0] = "sh"; nv[1] = "-c"; nv[2] = script; nv[3] = "sh";
-    memcpy(nv + 4, argv, (size_t)(argc + 1) * sizeof *nv); /* the original arguments, NULL included */
+    char *nv[argc + 6];
+    int n = 0;
+    nv[n++] = "sh"; nv[n++] = "-c"; nv[n++] = script; nv[n++] = "sh"; nv[n++] = exe;
+    for (int i = 1; i < argc; i++) nv[n++] = argv[i];
+    nv[n] = NULL;
     execv("/bin/sh", nv);
     die("/bin/sh: %s", strerror(errno));
 }
