@@ -112,7 +112,7 @@ static GLXContext ctx;
 static GLXFBConfig fbcfg; /* the config of `ctx` and of the GLX pixmap */
 static bool fbDbl;        /* it is double-buffered: frames are drawn to the front buffer */
 static int rrEvBase;         /* the first event number of the XRandR extension */
-static bool hasRandr, dirtyFs = true, dirtyScreen, fsPaused;
+static bool hasRandr, dirtyFs = true, dirtyScreen, fsPaused, fsKill; /* fsKill: a -K window is fullscreen, so the compositor must not be started */
 static bool hasDpms, blanked; /* DPMS is usable / the monitor is blanked (standby, suspend, off) */
 static int ssEvBase;          /* the first event number of the MIT-SCREEN-SAVER extension */
 static bool hasSaver, saverOn; /* it is usable / the X screensaver is on: the idle timeout (xset s) has struck, which is also what xss-lock hears and locks the screen on */
@@ -805,7 +805,7 @@ static void setCompositor(bool stop) {
    say) is left alone, when its name is known. */
 static void startCompositor(void) {
     pid_t running;
-    if (!compositor) return;
+    if (!compositor || fsKill) return; /* a -K window is already up: its stop (updateFullscreen) comes first */
     if (compName[0] && findProcs(compName, &running, 1)) info("%s is already running, not starting it", compName);
     else spawn(compositor);
 }
@@ -836,6 +836,7 @@ static void updateFullscreen(void) {
         lastState = state;
     }
     fsPaused = state != FS_NO;
+    fsKill = state == FS_KILL;
     setCompositor(state == FS_KILL);
 }
 
@@ -1279,8 +1280,9 @@ int main(int argc, char **argv) {
        that exits right away, and the first publish() makes it pick up the new wallpaper. */
     takeOverRoot();
     initGL();
-    startCompositor();
     initEvents();
+    updateFullscreen(); /* before startCompositor: a -K window already up must stop it, not have it started first */
+    startCompositor();
 
     /* running shader time is accumulated frame by frame, so a pause simply adds nothing */
     double shaderT = 0, lastNow = -1; unsigned long frameNo = 0;
