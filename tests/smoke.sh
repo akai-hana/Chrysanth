@@ -46,16 +46,20 @@ expect_code "missing shader exits 1" 1 "$code"
 expect_has "missing shader prints usage" "$out" "use: chrysanth"
 
 if [ -n "${DISPLAY:-}" ]; then
-    "$bin" -c "$here/fixtures/empty.conf" -f "$root/shaders/test/test-solid-color.frag" -q &
-    pid=$!
-    sleep 1
-    if kill -0 "$pid" 2>/dev/null; then
-        kill -TERM "$pid"
-        wait "$pid"; code=$?
-    else
-        wait "$pid"; code=$?
-    fi
-    expect_code "renders under X" 0 "$code"
+    render() {
+        "$bin" -c "$here/fixtures/empty.conf" -f "$1" -q &
+        pid=$!
+        sleep 1
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -TERM "$pid"
+            wait "$pid"; code=$?
+        else
+            wait "$pid"; code=$?
+        fi
+        expect_code "$2" 0 "$code"
+    }
+    render "$root/shaders/test/test-solid-color.frag" "renders under X"
+    render "$here/fixtures/gles.frag" "renders a GLES Shadertoy shader under X"
 else
     printf 'skip render test (DISPLAY is unset)\n'
 fi

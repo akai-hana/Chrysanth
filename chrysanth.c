@@ -282,6 +282,12 @@ static bool declares(const char *src, const char *name) {
     return false;
 }
 
+/* true if the author's #version line selects GLES (a Shadertoy WebGL export often carries one), which this desktop GL context cannot compile as is */
+static bool esVersion(const char *v) {
+    const char *p = strstr(v, " es");
+    return (p && (p[3] == '\0' || p[3] == '\r' || p[3] == ' ' || p[3] == '\t' || p[3] == '/')) || !strncmp(v, "#version 100", 12);
+}
+
 /* plain shaders pass through unchanged; Shadertoy shaders (mainImage, no main) get the Shadertoy uniforms and a main() wrapper. *channels: iChannel inputs are used.
    Everything is looked for in a copy of the source with its comments blanked, so that commented-out code (`// uniform float iTime;`, `// void main`) counts for nothing. */
 static char *prepareFrag(const char *src, bool *toy, bool *channels) {
@@ -309,6 +315,9 @@ static char *prepareFrag(const char *src, bool *toy, bool *channels) {
         snprintf(version, sizeof version, "%.*s", (int)MIN(n, sizeof version - 1), v);
         memset(v, ' ', n);
     }
+    /* The context is desktop GL 3.3 core: a GLES #version (Shadertoy's WebGL export) must become a desktop one, or its injected uniforms need a precision
+       statement they do not have. Precision qualifiers themselves are valid (and ignored) in desktop GLSL. */
+    if (esVersion(version)) snprintf(version, sizeof version, "#version 330 core");
     char *out = NULL; size_t outLen = 0;
     FILE *m = open_memstream(&out, &outLen);
     if (!m) die("out of memory");
