@@ -50,6 +50,8 @@ make install-config           # config and shaders to ~/.config/chrysanth/ (set 
 make test                     # smoke tests (renders too when DISPLAY is set)
 ```
 
+`make install-config` keeps an existing config and `shaders/` directory; pass `FORCE=1` to replace them.
+
 ## Usage
 
 ```

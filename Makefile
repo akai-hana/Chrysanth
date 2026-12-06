@@ -23,8 +23,16 @@ install: chrysanth
 	cp -R shaders "$(DESTDIR)$(DATADIR)/" # the example config's shader path is relative to the config file
 
 install-config:
-	install -Dm644 chrysanth.conf "$(CONFIG_DIR)/chrysanth.conf"
-	cp -R shaders "$(CONFIG_DIR)/" # likewise, for the config just installed
+	@if [ -e "$(CONFIG_DIR)/chrysanth.conf" ] && [ "$(FORCE)" != "1" ]; then \
+		echo "install-config: keeping existing $(CONFIG_DIR)/chrysanth.conf (use FORCE=1 to replace)"; \
+	else \
+		install -Dm644 chrysanth.conf "$(CONFIG_DIR)/chrysanth.conf"; \
+	fi
+	@if [ -e "$(CONFIG_DIR)/shaders" ] && [ "$(FORCE)" != "1" ]; then \
+		echo "install-config: keeping existing $(CONFIG_DIR)/shaders (use FORCE=1 to replace)"; \
+	else \
+		cp -R shaders "$(CONFIG_DIR)/"; \
+	fi
 
 uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/chrysanth" "$(DESTDIR)$(DATADIR)/chrysanth.conf"
