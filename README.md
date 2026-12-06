@@ -13,7 +13,7 @@
 - [Build](#build)
 - [Usage](#usage)
 - [Config](#config)
-- [Benchmarks](#benchmarks) _<-- TODO!_
+- [Benchmarks](#benchmarks)
 - [License](#license)
 
 ## About 菊
@@ -92,17 +92,41 @@ TODO: make it so that both accept wm_class and wm_name, no need for behavior dis
 
 ## Benchmarks
 
-TODO!
+All renderers were measured headless on a dedicated Xwayland display (`:1`), backed by a 1920×1080 sway output, running the same shader. The shader is deliberately cheap (an animated cosine palette), so the result is dominated by each renderer's presentation pipeline rather than by GPU shading. The machine is an AMD Ryzen 9 6900HX with a Radeon 680M iGPU, Mesa 26.3.1, Xwayland 24.1.15, sway 1.12, and Linux 7.2.15.
 
-<!--
-Every renderer was measured on the same machine, with the same shader, resolution and frame rate, over a fixed window of time. A renderer's cost isn't confined to its own process, since per-frame work also lands in the X server and the compositor, so all three are reported.
+Each value is the median of 3 runs (5 s warmup, 10 s measurement). CPU is the percentage of one core; RSS is the peak of the renderer's process tree. Frames were counted at the X server — one `_XROOTPMAP_ID` PropertyNotify per frame for root renderers, one XDamage notification per frame for window renderers — not taken from each application's own counter. The X-level counts agreed with the applications' own frame counters (shadow: 60.0 FPS, neowall: 62.3 FPS) within 2%.
 
-| Renderer | Client CPU | Xorg CPU (delta) | Compositor CPU (delta) | RSS | Startup |
-|---|---|---|---|---|---|
-| Chrysanth (direct) | | | | | |
-| shadow, `-m root` | | | | | |
-| shadow, `-m background` | | | | | |
--->
+| Renderer | Presentation | FPS | Client CPU | Xwayland CPU | sway CPU | Total CPU | RSS | Startup |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **Chrysanth** | direct GLX into the root pixmap | 60.1 | 0.3% | 0.3% | 0.1% | **0.8%** | 55 MB | 0.06 s |
+| shadow `-m root` | GPU→CPU readback + `XPutImage` every frame | 59.9 | 39.1% | 18.9% | 0.3% | **58.3%** | 130 MB | 0.7 s |
+| shadow `-m background` | GLFW window | 59.9 | 4.4% | 0.9% | 1.0% | **6.3%** | 112 MB | 0.8 s |
+| neowall (X11) | EGL window | 63.4 | 2.2% | 1.1% | 0.8% | **4.1%** | 67 MB | 0.14 s |
+
+On this machine Chrysanth's renderer + X server cost is well under 1% of a core: about 5× lower than neowall, 8× lower than shadow's window mode, and roughly 70× lower than shadow's root mode. The gap is the readback and upload. shadow's root mode moves a 1920×1080×4 B frame from the GPU to the CPU and then over the X socket 60 times a second (~500 MB/s), while Chrysanth renders into the pixmap the compositor already uses.
+
+<details>
+<summary>Benchmark shader</summary>
+
+```glsl
+void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+    vec2 uv = fragCoord / iResolution.xy;
+    vec3 c = 0.5 + 0.5 * cos(iTime + uv.xyx * vec3(2.0, 3.0, 4.0));
+    fragColor = vec4(c, 1.0);
+}
+```
+
+shadow used the equivalent plain GLSL form, with `uniform vec2 resolution`, `uniform float time` and `out vec4 diffuseColor`.
+</details>
+
+A few caveats:
+
+- **Xwayland does not composite the X root** in rootless mode: the root renderers produced their pixmaps but they were not scanned out, so sway's CPU is near zero for them. On a real composited desktop the compositor would add a full-screen pass for both; the client and X server columns are the directly comparable part.
+- **neowall was not capped** at 60 FPS: its explicit frame limiter misbehaved on this headless output, so it free-ran at ~63 FPS (its own counter said 62.3). It is also a window-mode renderer; its root-pixmap update is throttled to 1 Hz for Conky-style tools.
+- **RSS includes language runtimes and GPU driver mappings**, not just the renderer code (shadow is Python). CPU values below 1% are near the 10 ms sampling resolution, and totals may differ from the sum of the displayed components by rounding.
+- shadow's root mode took ~1.3 s to start on its first run; later runs ~0.7 s, and the table uses the median. Startup is launch → first frame: the first root-pixmap update for root renderers, or the first painted pixel for window renderers.
+
+Versions: Chrysanth `7a9d235`; shadow `5939ca2`; neowall `0.11.1` (`d1a7d89`, X11 backend only).
 
 ## License
 
