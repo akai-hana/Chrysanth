@@ -615,7 +615,7 @@ static bool matches(Window win, const StrList *l, bool withTitle) {
     if (XGetClassHint(d, win, &h)) { hit = inList(l, h.res_name) || inList(l, h.res_class); XFree(h.res_name); XFree(h.res_class); }
     if (hit || !withTitle) return hit;
     Atom t; int fmt; unsigned long n = 0, left; unsigned char *p = NULL; /* the UTF-8 title, _NET_WM_NAME */
-    if (XGetWindowProperty(d, win, A[A_NETNAME], 0, 1024, False, A[A_UTF8], &t, &fmt, &n, &left, &p) == Success && p && fmt == 8 && n && strlen((char *)p) == n)
+    if (XGetWindowProperty(d, win, A[A_NETNAME], 0, 1024, False, A[A_UTF8], &t, &fmt, &n, &left, &p) == Success && t == A[A_UTF8] && p && fmt == 8 && n && strlen((char *)p) == n)
         hit = inList(l, (char *)p); /* the property is NUL-terminated by Xlib; an embedded NUL must not truncate the match */
     if (p) XFree(p);
     char *legacy = NULL; /* the old WM_NAME */
