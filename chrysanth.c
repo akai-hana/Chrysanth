@@ -151,6 +151,7 @@ static void spawn(const char *cmd) {
     unsetenv("DRI_PRIME");
     /* it must not read our terminal or hold our stdout pipe open; stderr stays, so a compositor that fails at startup can say why */
     if (!freopen("/dev/null", "r", stdin) || !freopen("/dev/null", "w", stdout)) { /* best effort */ }
+    if (d) close(ConnectionNumber(d)); /* not FD_CLOEXEC on every libX11: the compositor must not keep our X client (and its resources) alive */
     execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
     warn("cannot run %s: %s", cmd, strerror(errno));
     _exit(127);
