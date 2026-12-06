@@ -14,6 +14,7 @@
 - [Usage](#usage)
 - [Config](#config)
 - [Benchmarks](#benchmarks) _<-- TODO!_
+- [License](#license)
 
 ## About 菊
 
@@ -102,6 +103,10 @@ Every renderer was measured on the same machine, with the same shader, resolutio
 | shadow, `-m root` | | | | | |
 | shadow, `-m background` | | | | | |
 -->
+
+## License
+
+MIT — see [LICENSE](LICENSE).
 
 ---
 
