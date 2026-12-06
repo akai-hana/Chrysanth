@@ -888,7 +888,7 @@ static void initEvents(void) {
     if ((hasSaver = XScreenSaverQueryExtension(d, &ssEvBase, &ssErr))) {
         XScreenSaverInfo si;
         XScreenSaverSelectInput(d, root, ScreenSaverNotifyMask);
-        saverOn = XScreenSaverQueryInfo(d, root, &si) && si.state == ScreenSaverOn; /* it may already be on when we start */
+        saverOn = XScreenSaverQueryInfo(d, root, &si) && (si.state == ScreenSaverOn || si.state == ScreenSaverCycle); /* it may already be on when we start */
     }
     setupWatch(fragFile);
     hasDpms = DPMSQueryExtension(d, &dpmsEv, &dpmsErr) && DPMSCapable(d);
