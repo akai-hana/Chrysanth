@@ -20,12 +20,15 @@ clean:
 install: chrysanth
 	install -Dm755 chrysanth "$(DESTDIR)$(BINDIR)/chrysanth"
 	install -Dm644 chrysanth.conf "$(DESTDIR)$(DATADIR)/chrysanth.conf"
+	cp -R shaders "$(DESTDIR)$(DATADIR)/" # the example config's shader path is relative to the config file
 
 install-config:
 	install -Dm644 chrysanth.conf "$(CONFIG_DIR)/chrysanth.conf"
+	cp -R shaders "$(CONFIG_DIR)/" # likewise, for the config just installed
 
 uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/chrysanth" "$(DESTDIR)$(DATADIR)/chrysanth.conf"
+	rm -rf "$(DESTDIR)$(DATADIR)/shaders"
 
 test: chrysanth
 	sh tests/smoke.sh

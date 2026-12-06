@@ -44,9 +44,9 @@ cd Chrysanth
 
 # Install (optional)
 make                          # builds ./chrysanth
-make install                  # binary to /usr/local/bin, example config to /usr/local/share/chrysanth
+make install                  # binary to /usr/local/bin, example config and shaders to /usr/local/share/chrysanth
 make install PREFIX=~/.local  # the same without root
-make install-config           # config to ~/.config/chrysanth/ (set `shader` there)
+make install-config           # config and shaders to ~/.config/chrysanth/ (set `shader` there)
 make test                     # smoke tests (renders too when DISPLAY is set)
 ```
 
