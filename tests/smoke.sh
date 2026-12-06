@@ -34,6 +34,9 @@ expect_has "single quoted item stays one" "$out" "window rules: 0 pause exceptio
 out=$(run -c "$here/fixtures/hashlist.conf"); code=$?
 expect_has "a # inside a later quoted item is not a comment" "$out" "window rules: 0 pause exceptions, 4 kill compositor, 0 borderless kill"
 
+out=$(run -c "$here/fixtures/unmatched.conf"); code=$?
+expect_has "an unmatched quote still strips a trailing comment" "$out" "window rules: 0 pause exceptions, 1 kill compositor, 0 borderless kill"
+
 out=$(run -c "$here/fixtures/unknown.conf"); code=$?
 expect_has "unknown key warns" "$out" "unknown key 'bogus'"
 

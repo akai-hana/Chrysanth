@@ -1011,11 +1011,13 @@ static char *clean(char *s, bool comment, bool unquote) {
         for (char *p = s; *p;) {
             if (itemStart && (*p == '"' || *p == '\'')) {
                 char *close = strchr(p + 1, *p);
-                if (!close) break; /* an unterminated quote runs to the end of the line */
-                p = close + 1;
-                itemStart = false;
-                afterQuote = true;
-                continue;
+                if (close) { /* skip the quoted item, # and , included */
+                    p = close + 1;
+                    itemStart = false;
+                    afterQuote = true;
+                    continue;
+                }
+                /* an unmatched quote is just a character, so a trailing comment still strips */
             }
             if (*p == '#' && (itemStart || afterQuote || p == s || p[-1] == ' ' || p[-1] == '\t')) { *p = 0; break; }
             if (*p == ',') itemStart = true;
