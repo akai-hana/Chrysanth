@@ -1154,25 +1154,17 @@ static ssize_t exePath(char *buf, size_t size) { /* this binary's path, NUL-term
 /* Default config: $XDG_CONFIG_HOME/chrysanth/chrysanth.conf (else ~/.config/chrysanth/chrysanth.conf), then
    chrysanth.conf next to the running binary (so a checkout works as it is); NULL if neither exists. */
 static char *defaultConfigPath(void) {
-    const char *xdg = getenv("XDG_CONFIG_HOME"), *exeDir = NULL;
-    char exe[EXE_PATH_MAX], *slash, *found = NULL;
-    if (exePath(exe, sizeof exe) > 0 && (slash = strrchr(exe, '/'))) {
+    const char *xdg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+    char exe[EXE_PATH_MAX], *slash, *p = NULL;
+    if (xdg && *xdg) { if (asprintf(&p, "%s/chrysanth/chrysanth.conf", xdg) < 0) p = NULL; }
+    else if (home && *home) { if (asprintf(&p, "%s/.config/chrysanth/chrysanth.conf", home) < 0) p = NULL; }
+    if (p && access(p, R_OK)) { free(p); p = NULL; }
+    if (!p && exePath(exe, sizeof exe) > 0 && (slash = strrchr(exe, '/'))) {
         *slash = 0;
-        exeDir = exe;
+        if (asprintf(&p, "%s/chrysanth.conf", exe) < 0) p = NULL;
+        if (p && access(p, R_OK)) { free(p); p = NULL; }
     }
-    struct { const char *fmt, *dir; } cand[] = {{"%s/chrysanth/chrysanth.conf", xdg}, {"%s/chrysanth.conf", exeDir}}; /* in order of preference */
-    if (!(xdg && *xdg)) {
-        cand[0].fmt = "%s/.config/chrysanth/chrysanth.conf";
-        cand[0].dir = getenv("HOME");
-    }
-    for (int i = 0; i < ARRAY_LEN(cand) && !found; i++) {
-        char *p = NULL;
-        if (cand[i].dir && *cand[i].dir && asprintf(&p, cand[i].fmt, cand[i].dir) >= 0) {
-            if (access(p, R_OK)) free(p);
-            else found = p;
-        }
-    }
-    return found;
+    return p;
 }
 
 /* shader choice */
