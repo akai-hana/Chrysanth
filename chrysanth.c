@@ -284,8 +284,19 @@ static bool declares(const char *src, const char *name) {
 
 /* true if the author's #version line selects GLES (a Shadertoy WebGL export often carries one), which this desktop GL context cannot compile as is */
 static bool esVersion(const char *v) {
-    const char *p = strstr(v, " es");
-    return (p && (p[3] == '\0' || p[3] == '\r' || p[3] == ' ' || p[3] == '\t' || p[3] == '/')) || !strncmp(v, "#version 100", 12);
+    /* #version <number> [profile]: only "es" is GLES, and GLES 1.00 (100) predates the profile token. Parse tokens, so a comment after them cannot confuse it. */
+    const char *p = v;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "#version", 8)) return false;
+    p += 8;
+    while (*p == ' ' || *p == '\t') p++;
+    char *end;
+    long num = strtol(p, &end, 10);
+    if (end == p) return false;
+    if (num == 100) return true;
+    p = end;
+    while (*p == ' ' || *p == '\t') p++;
+    return !strncmp(p, "es", 2) && (p[2] == '\0' || p[2] == ' ' || p[2] == '\t' || p[2] == '\r' || p[2] == '/');
 }
 
 /* plain shaders pass through unchanged; Shadertoy shaders (mainImage, no main) get the Shadertoy uniforms and a main() wrapper. *channels: iChannel inputs are used.
