@@ -100,7 +100,7 @@ Each value is the median of 3 runs (5 s warmup, 10 s measurement). CPU is the pe
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | **Chrysanth** | direct GLX into the root pixmap | 60.1 | 0.3% | 0.3% | 0.1% | **0.8%** | 55 MB | 0.06 s |
 | shadow `-m root` | GPU→CPU readback + `XPutImage` every frame | 59.9 | 39.1% | 18.9% | 0.3% | **58.3%** | 130 MB | 0.7 s |
-| shadow `-m background` | GLFW window | 59.9 | 4.4% | 0.9% | 1.0% | **6.3%** | 112 MB | 0.8 s |
+| shadow `-m background` | GLFW window | 59.9 | 4.4% | 0.9% | 1.0% | **6.2%** | 112 MB | 0.8 s |
 | neowall (X11) | EGL window | 63.4 | 2.2% | 1.1% | 0.8% | **4.1%** | 67 MB | 0.14 s |
 
 On this machine Chrysanth's renderer + X server cost is well under 1% of a core: about 5× lower than neowall, 8× lower than shadow's window mode, and roughly 70× lower than shadow's root mode. The gap is the readback and upload. shadow's root mode moves a 1920×1080×4 B frame from the GPU to the CPU and then over the X socket 60 times a second (~500 MB/s), while Chrysanth renders into the pixmap the compositor already uses.
