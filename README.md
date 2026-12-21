@@ -22,7 +22,9 @@ Chrysanth is a shader renderer for X11 desktop wallpapers.
 
 It renders GLSL fragment shaders to your background wallpaper (X11's root window pixmap), allowing to have a live shader render as your desktop's wallpaper.
 
-It offers several QoL features, such as fullscreen detection to smartly pause/resume the shader, as well as a config file to manage exceptions, rendering settings, shader-picking randomization on launch, and command wrapping/appending to tie a compositor to Chrysanth's lifecycle.
+It offers several QoL features, such as fullscreen and maximized window detection to smartly pause/resume the shader, as well as a config file to manage exceptions, rendering settings, shader-picking randomization on launch, and command wrapping/appending to tie a compositor to Chrysanth's lifecycle.
+
+Shaders that never change (no `iTime`/`iFrame`) are drawn once and then idle; shaders that only use `iDate` refresh once per second. Optional automatic resolution scaling (`dynamic_scale` / `-D`) lowers the render scale when an animated shader cannot keep up and raises it again when there is headroom.
 
 Chrysanth is compatible with regular .frag files, or Shadertoy-downloaded shaders.
 
@@ -52,6 +54,8 @@ make test                     # smoke tests (renders too when DISPLAY is set)
 ```
 
 `make install-config` keeps an existing config and `shaders/` directory; pass `FORCE=1` to replace them.
+
+On Debian/Ubuntu, the build dependencies are `build-essential libx11-dev libxrandr-dev libxext-dev libxfixes-dev libxss-dev libgl1-mesa-dev`.
 
 ## Usage
 
@@ -89,6 +93,10 @@ xprop | grep -E "WM_CLASS|WM_NAME"
 
 `fullscreen_kill_compositor_borderless` (`-B`) is for games that run in borderless mode: a plain window sized to the screen, without `_NET_WM_STATE_FULLSCREEN` (osu!lazer's default). Such a window is treated as fullscreen when it fills at least 95% of the root, and the compositor is stopped exactly as with `-K`. This keeps maximized/tiled windows of other applications from triggering it.
 TODO: make it so that both accept wm_class and wm_name, no need for behavior distinction
+
+Opaque fullscreen windows covering the whole root pause rendering. Opaque maximized windows covering the whole root pause it too, but never stop the compositor: `-K` applies to fullscreen windows only. `fullscreen_pause_exceptions` (`-k`) excludes both fullscreen and maximized windows from pausing (unless a `-K` window is actually fullscreen).
+
+`dynamic_scale` (or `-D on`) lets Chrysanth lower the render scale automatically when an animated shader cannot keep up with the target FPS, and raise it back toward `scale` when there is headroom. It is off by default, never drops below 10% of the root and is only applied to shaders that animate over time.
 
 ## Benchmarks
 

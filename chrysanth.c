@@ -1,12 +1,12 @@
 /* ~>[^=-| chrysanth.c >-***<> */ 
 /* X11 shader render wallpaper */
 
-/* build: make   (links -lX11 -lXrandr -lXext -lXss -lGL -lm)
+/* build: make   (links -lX11 -lXrandr -lXext -lXfixes -lXss -lGL -lm)
  * usage: chrysanth -f shader.frag [options]; (-h, --help)
  *
  * The shader is rendered directly into X11's root background's GLX pixmap.
- * Rendering pauses while an opaque window covering the whole root is fullscreen,
- * while the X screensaver is on, and while DPMS has the monitor blanked.
+ * Rendering pauses while an opaque window covering the whole root is fullscreen
+ * or maximized, while the X screensaver is on, and while DPMS has the monitor blanked.
  */
 
 #define _GNU_SOURCE
@@ -36,6 +36,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xmd.h>
 #include <X11/Xutil.h>
+#include <X11/extensions/Xfixes.h>
 #include <X11/extensions/Xrandr.h>
 #include <X11/extensions/dpms.h>
 #include <X11/extensions/scrnsaver.h>
@@ -73,6 +74,16 @@ static void __attribute__((format(printf, 1, 2))) warn(const char *fmt, ...) {
 #define FPS_MIN 0.01               /* the accepted frame rates (-F): the period 1/fps must stay a sane number of seconds... */
 #define FPS_MAX 1000.0
 #define SPEED_MAX 1e6              /* ...and |speed| (-s) small enough that shader time and the float uniform made from it never overflow */
+#define MAXIMIZED_GAP 64           /* pixels of WM chrome/panel tolerated around a maximized window */
+#define MAXIMIZED_COVER 95         /* a maximized window must cover this percentage of the root's area */
+#define DYN_SCALE_MIN 0.1          /* automatic scaling (-D) never renders below this fraction of the root */
+#define DYN_SCALE_DOWN 0.85        /* ...drops by this factor when frames are consistently late... */
+#define DYN_SCALE_UP 1.1           /* ...and climbs back by this factor when there is headroom */
+#define DYN_SLOW_FRAMES 5          /* late frames in a row before the scale drops */
+#define DYN_FAST_FRAMES 120        /* fast frames in a row before it climbs */
+#define DYN_COOLDOWN 1.0           /* seconds between automatic scale changes */
+#define DYN_BUSY 0.85              /* a frame this close to the target period counts as late */
+#define DYN_IDLE 0.50              /* a frame this far below it counts as headroom */
 
 typedef struct { const char **v; int n; } StrList;
 static void listAdd(StrList *l, const char *item) {
@@ -86,25 +97,33 @@ static int sfd = -1;             /* signalfd for SIGINT/SIGTERM/SIGHUP/SIGUSR1, 
 static sigset_t origMask;        /* the signal mask we started with: children get it back */
 static int xerrors;              /* X protocol errors seen so far (counted, never fatal) */
 static bool xerrQuiet;           /* they are expected right now (context probing): counted, not printed */
+static bool hasXfixes;           /* XFIXES selection events keep `composited` current without polling */
+static int xfEvBase;             /* the first event number of the XFIXES extension */
 
 static char *shaderPath, *compositor, *wrapCmd; /* shaderPath: -f, a shader file or a directory of them; wrapCmd: -W, chrysanth re-executes itself under it */
 static const char *fragFile; /* the shader file actually loaded: the candidate that compiled (see resolveShader), reloaded and watched */
-static double speed = 1.0, scale = 1.0, fps = 30.0; /* doubles, so that no setting can overflow a float on its way in (see checkSettings for the ranges) */
+static double speed = 1.0, scale = 1.0, scaleMax = 1.0, fps = 30.0; /* doubles, so that no setting can overflow a float on its way in (see checkSettings for the ranges) */
 static double wrapSec; /* -T: shader time goes back to 0 after this many seconds; 0: it never does */
+static bool dynamicScale; /* -D: lower the render scale automatically when the shader cannot keep up */
+static double dynScaleNext; /* monoSec() time of the next automatic scale change */
+static int dynSlow, dynFast; /* consecutive late / early frames */
 static StrList pauseExempt; /* -k fullscreen_pause_exceptions: WM_CLASS names whose fullscreen windows are see-through */
 static StrList killComp; /* -K fullscreen_kill_compositor: WM_CLASS names; while one is fullscreen, the compositor is stopped */
 static StrList killCompBorderless; /* -B fullscreen_kill_compositor_borderless: windows that count as fullscreen from geometry alone (games in borderless mode) */
 static char *compProc; /* -N: the compositor's process name, when it cannot be guessed from -C */
 static char compName[64] = "picom"; /* the process name -K stops and the already-running check looks for: -N, else guessed from -C (see initCompName); empty: unknown, both are off */
 static bool compAbsent, compKilled; /* -K window up but no compositor running (nothing to restart) / we stopped it and owe it a restart */
+static bool compStopPending, compStartPending; /* SIGTERM was sent and its exit is awaited / the compositor should be (re)started once it is gone */
+static double compStopUntil, nextCompPoll; /* when to stop waiting for the exit / when to look at /proc again */
 
 static Display *d;
 static Window root, watched; /* watched: the active window whose state changes wake us up */
 static XWindowAttributes wa;
 /* the atoms we use: A[] is filled from atomNames[] (_XROOTPMAP_ID, ESETROOT_PMAP_ID: what picom reads) */
-enum { A_ACTIVE, A_STATE, A_FULLSCREEN, A_OPACITY, A_ROOTPMAP, A_ESETPMAP, A_NETNAME, A_UTF8, A_COUNT };
+enum { A_ACTIVE, A_STATE, A_FULLSCREEN, A_MAXVERT, A_MAXHORZ, A_OPACITY, A_ROOTPMAP, A_ESETPMAP, A_NETNAME, A_UTF8, A_COUNT };
 static char *atomNames[A_COUNT] = {
-    [A_ACTIVE] = "_NET_ACTIVE_WINDOW", [A_STATE] = "_NET_WM_STATE", [A_FULLSCREEN] = "_NET_WM_STATE_FULLSCREEN", [A_OPACITY] = "_NET_WM_WINDOW_OPACITY",
+    [A_ACTIVE] = "_NET_ACTIVE_WINDOW", [A_STATE] = "_NET_WM_STATE", [A_FULLSCREEN] = "_NET_WM_STATE_FULLSCREEN",
+    [A_MAXVERT] = "_NET_WM_STATE_MAXIMIZED_VERT", [A_MAXHORZ] = "_NET_WM_STATE_MAXIMIZED_HORZ", [A_OPACITY] = "_NET_WM_WINDOW_OPACITY",
     [A_ROOTPMAP] = "_XROOTPMAP_ID", [A_ESETPMAP] = "ESETROOT_PMAP_ID", [A_NETNAME] = "_NET_WM_NAME", [A_UTF8] = "UTF8_STRING",
 };
 static Atom A[A_COUNT];
@@ -120,6 +139,9 @@ static double nextDpmsT, nextCompCheck, nextT; /* monoSec() time of the next DPM
 static Atom aCM;          /* _NET_WM_CM_Sn: the selection an EWMH compositor owns while it is running */
 static bool composited;   /* ... and whether it currently has an owner */
 static unsigned prog;    /* the current shader program */
+enum { DYN_NONE, DYN_DATE, DYN_ANIM }; /* what can change the shader's output: nothing, only iDate (1 Hz), or time/frame (at fps) */
+static int dynKind = DYN_ANIM;
+static bool needRender = true; /* the current surface/program has not been drawn yet */
 static StrList cands;    /* shader files to try, in order */
 static int ino = -1;          /* inotify fd watching the shader's directory (-1: no reload on save) */
 static const char *watchName; /* the shader's file name, without its directory */
@@ -427,6 +449,22 @@ static void bindUniforms(void) {
     if (U[U_FRAMERATE].loc >= 0) glUniform1f(U[U_FRAMERATE].loc, (float)fps);
     if (U[U_SAMPLERATE].loc >= 0) glUniform1f(U[U_SAMPLERATE].loc, 44100.0f); /* Shadertoy's default audio sample rate */
     if (U[U_MOUSE].loc >= 0) glUniform4f(U[U_MOUSE].loc, 0, 0, 0, 0);
+    /* Which inputs can change the output? If only iDate is live, one frame per second is enough; if nothing is live, one frame per surface/program. */
+    bool timeLive = U[U_TIME].loc >= 0 || U[U_DELTA].loc >= 0;
+    if (U[U_FRAME].loc >= 0 || (speed != 0 && timeLive)) dynKind = DYN_ANIM;
+    else if (U[U_DATE].loc >= 0) dynKind = DYN_DATE;
+    else dynKind = DYN_NONE;
+}
+
+static void setDateUniform(void) { /* cached: iDate only changes once per second */
+    static time_t last = (time_t)-1;
+    static struct tm lt;
+    time_t tt = time(NULL);
+    if (tt != last) {
+        last = tt;
+        if (!localtime_r(&tt, &lt)) memset(&lt, 0, sizeof lt);
+    }
+    glUniform4f(U[U_DATE].loc, lt.tm_year + 1900, lt.tm_mon, lt.tm_mday, lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec);
 }
 
 static void setUniforms(double t, double dt, unsigned long frame) {
@@ -436,13 +474,10 @@ static void setUniforms(double t, double dt, unsigned long frame) {
         if (U[U_FRAME].type == GL_INT) glUniform1i(U[U_FRAME].loc, (int)(frame & 0x7fffffff));
         else glUniform1f(U[U_FRAME].loc, (float)(frame & 0xffffff)); /* a float counts exactly up to 2^24 */
     }
-    if (U[U_DATE].loc >= 0) {
-        time_t tt = time(NULL);
-        struct tm lt;
-        localtime_r(&tt, &lt);
-        glUniform4f(U[U_DATE].loc, lt.tm_year + 1900, lt.tm_mon, lt.tm_mday, lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec);
-    }
+    if (U[U_DATE].loc >= 0) setDateUniform();
 }
+
+static void surfaceScale(double ns);
 
 /* makes np the running program; the old one is deleted (at startup there is none: glDeleteProgram ignores 0) */
 static void useProgram(unsigned np) {
@@ -450,6 +485,8 @@ static void useProgram(unsigned np) {
     prog = np;
     glUseProgram(prog);
     bindUniforms();
+    needRender = true;
+    if (dynKind != DYN_ANIM && scale != scaleMax) surfaceScale(scaleMax); /* a static shader should be drawn at full quality */
 }
 
 static void reloadShader(void) {
@@ -488,6 +525,22 @@ static void drainWatch(void) {
 }
 
 /* surface */
+/* below full size: render offscreen, upscale into the pixmap. RGBA8, because GL promises that format can be rendered to (RGB8 it does not) */
+static void fboCreate(void) {
+    glGenRenderbuffers(1, &S.rb);
+    glGenFramebuffers(1, &S.fbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, S.rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, S.rw, S.rh);
+    glBindFramebuffer(GL_FRAMEBUFFER, S.fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, S.rb);
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) die("framebuffer incomplete (status 0x%x)", status);
+}
+
+static void fboDestroy(void) {
+    if (S.fbo) { glDeleteFramebuffers(1, &S.fbo); glDeleteRenderbuffers(1, &S.rb); S.fbo = S.rb = 0; }
+}
+
 /* the root-sized pixmap, wrapped as a GLX pixmap that GL renders into (made current here) */
 static void surfaceCreate(int w, int h) {
     S = (struct Surface){.w = w, .h = h};
@@ -498,29 +551,59 @@ static void surfaceCreate(int w, int h) {
     S.gp = glXCreatePixmap(d, fbcfg, S.pm, NULL);
     XSync(d, False);
     if (!S.gp || xerrors != before || !glXMakeCurrent(d, S.gp, ctx)) die("cannot render into the GLX pixmap");
-    if (S.rw != w || S.rh != h) { /* below full size: render offscreen, upscale into the pixmap. RGBA8, because GL promises that format can be rendered to (RGB8 it does not) */
-        glGenRenderbuffers(1, &S.rb);
-        glGenFramebuffers(1, &S.fbo);
-        glBindRenderbuffer(GL_RENDERBUFFER, S.rb);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, S.rw, S.rh);
-        glBindFramebuffer(GL_FRAMEBUFFER, S.fbo);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, S.rb);
-        GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-        if (status != GL_FRAMEBUFFER_COMPLETE) die("framebuffer incomplete (status 0x%x)", status);
-    }
+    if (S.rw != w || S.rh != h) fboCreate();
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     if (fbDbl) glDrawBuffer(GL_FRONT); /* the default framebuffer's draw buffer sticks across binds */
     glViewport(0, 0, S.rw, S.rh); /* viewport state is the context's, not the framebuffer's: it needs setting once per surface */
+    needRender = true;
     info("%dx%d, rendering at %dx%d%s", w, h, S.rw, S.rh, S.fbo ? "" : " (no intermediate buffer)");
 }
 
 static void surfaceDestroy(void) {
     glFinish();
-    if (S.fbo) { glDeleteFramebuffers(1, &S.fbo); glDeleteRenderbuffers(1, &S.rb); }
+    fboDestroy();
     glXMakeCurrent(d, None, NULL); /* the new GLX pixmap gets bound by surfaceCreate */
     glXDestroyPixmap(d, S.gp);
     XFreePixmap(d, S.pm);
     memset(&S, 0, sizeof S);
+}
+
+/* changes the render scale without recreating the root-sized pixmap: only the offscreen target changes */
+static void surfaceScale(double ns) {
+    if (ns < DYN_SCALE_MIN) ns = DYN_SCALE_MIN;
+    if (ns > scaleMax) ns = scaleMax;
+    int rw = (int)fmax(S.w * ns + 0.5, 1), rh = (int)fmax(S.h * ns + 0.5, 1);
+    if (rw == S.rw && rh == S.rh) { scale = ns; return; }
+    scale = ns; S.rw = rw; S.rh = rh;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    fboDestroy();
+    if (S.rw != S.w || S.rh != S.h) fboCreate();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (fbDbl) glDrawBuffer(GL_FRONT);
+    glViewport(0, 0, S.rw, S.rh);
+    setResolution();
+    needRender = true;
+    info("render scale %.2f: %dx%d", scale, S.rw, S.rh);
+}
+
+/* -D: drop the render scale when frames run late, raise it again when there is headroom (only animated shaders) */
+static void adaptScale(double renderSec, double period, double now) {
+    if (!dynamicScale || dynKind != DYN_ANIM || now < dynScaleNext) return;
+    if (renderSec > DYN_BUSY * period) {
+        dynFast = 0;
+        if (++dynSlow >= DYN_SLOW_FRAMES) {
+            dynSlow = 0; dynScaleNext = now + DYN_COOLDOWN;
+            if (scale > DYN_SCALE_MIN + 1e-9) surfaceScale(scale * DYN_SCALE_DOWN);
+        }
+    } else if (renderSec < DYN_IDLE * period) {
+        dynSlow = 0;
+        if (++dynFast >= DYN_FAST_FRAMES) {
+            dynFast = 0; dynScaleNext = now + DYN_COOLDOWN;
+            if (scale < scaleMax - 1e-9) surfaceScale(scale * DYN_SCALE_UP);
+        }
+    } else {
+        dynSlow = dynFast = 0;
+    }
 }
 
 /* `run` is the running shader time, `dt` the real seconds since the previous frame */
@@ -543,21 +626,39 @@ static void setPmapProp(Atom prop, Pixmap pm) {
 }
 
 /* Is an EWMH compositor (picom, ...) painting the screen? If so, the root window's own contents are hidden: rewriting _XROOTPMAP_ID makes the compositor
-   repaint, so the per-frame XClearWindow (a full-screen copy in the X server) is unnecessary. Checked once a second, since the owner can change at any time. */
-static void updateComposited(double now) {
-    if (now < nextCompCheck) return;
-    nextCompCheck = now + 1.0;
-    bool was = composited;
-    composited = aCM && XGetSelectionOwner(d, aCM) != None;
-    if (composited != was) info("compositor %s: %s the root every frame", composited ? "detected" : "gone", composited ? "not clearing" : "clearing");
+   repaint, so the per-frame XClearWindow (a full-screen copy in the X server) is unnecessary. XFIXES reports ownership changes as they happen; without it
+   the owner is polled once a second, since it can change at any time. */
+static void setComposited(bool on) {
+    if (on == composited) return;
+    composited = on;
+    info("compositor %s: %s the root every frame", on ? "detected" : "gone", on ? "not clearing" : "clearing");
+    /* a compositor that just started needs one PropertyNotify to pick up an already rendered (e.g. static) frame; without one, clear the root once */
+    if (S.announced) {
+        if (on) setPmapProp(A[A_ROOTPMAP], S.pm);
+        else XClearWindow(d, root);
+        XFlush(d);
+    }
 }
 
-/* Make the frame visible. _XROOTPMAP_ID is rewritten every frame on purpose: GL rendering raises no damage event for picom, but a PropertyNotify on it
-   makes picom repaint the root, even when the value is identical. ESETROOT_PMAP_ID only has to exist and match (takeOverRoot checks it), so it is written
-   once per surface, with the background pixmap, which also only changes when the surface is recreated. */
+static void updateComposited(double now) {
+    if (hasXfixes || now < nextCompCheck) return;
+    nextCompCheck = now + 1.0;
+    setComposited(aCM && XGetSelectionOwner(d, aCM) != None);
+}
+
+/* Make the frame visible. When a compositor is running, _XROOTPMAP_ID is rewritten every frame on purpose: GL rendering raises no damage event for picom,
+   but a PropertyNotify on it makes picom repaint the root, even when the value is identical. Without one, only the initial property write is needed and
+   XClearWindow puts the new frame on screen. ESETROOT_PMAP_ID only has to exist and match (takeOverRoot checks it), so it is written once per surface, with
+   the background pixmap, which also only changes when the surface is recreated. */
 static void publish(void) {
-    if (!S.announced) { XSetWindowBackgroundPixmap(d, root, S.pm); setPmapProp(A[A_ESETPMAP], S.pm); S.announced = true; }
-    setPmapProp(A[A_ROOTPMAP], S.pm);
+    if (!S.announced) {
+        XSetWindowBackgroundPixmap(d, root, S.pm);
+        setPmapProp(A[A_ESETPMAP], S.pm);
+        setPmapProp(A[A_ROOTPMAP], S.pm);
+        S.announced = true;
+    } else if (composited) {
+        setPmapProp(A[A_ROOTPMAP], S.pm); /* only a compositor needs the per-frame PropertyNotify */
+    }
     if (!composited) XClearWindow(d, root); /* without a compositor, this is what puts the new frame on screen */
     XFlush(d);
 }
@@ -625,40 +726,48 @@ static bool matches(Window win, const StrList *l, bool withTitle) {
 
 enum { FS_NO, FS_PAUSE, FS_KILL }; /* what a window asks of us: nothing, pausing the shader, or pausing it and stopping the compositor */
 
-/* FS_NO unless the window is fullscreen, opaque, covers the whole root (a fullscreen window on one monitor leaves the wallpaper visible on the others) and is
-   not on the -k list: then FS_PAUSE, or FS_KILL when, on top of that, the window is on the -K list, matched by WM_CLASS or by window title (-K wins over -k). */
+/* FS_NO unless the window is fullscreen (or maximized: an opaque maximized window hides the wallpaper too), opaque, covers the whole root
+   (a fullscreen window on one monitor leaves the wallpaper visible on the others) and is not on the -k list: then FS_PAUSE, or FS_KILL when it is
+   a fullscreen window on the -K list, matched by WM_CLASS or by window title (-K wins over -k), or a -B borderless game.  A maximized window
+   only pauses: it must not stop the compositor, so listing e.g. a browser in -K does not kill picom when it is merely maximized. */
 static int fullscreenState(Window win) {
     unsigned long v[MAX_PROP_ITEMS];
-    bool fs = false;
+    bool fs = false, maxVert = false, maxHorz = false;
     if (!win || win == root) return FS_NO;
 
     /* the checks are ordered by cost in X round trips: most windows stop at the first, the -k/-K matching and the geometry come last */
-    for (int i = 0, n = getProp(win, A[A_STATE], XA_ATOM, v); i < n; i++) fs |= v[i] == A[A_FULLSCREEN];
+    for (int i = 0, n = getProp(win, A[A_STATE], XA_ATOM, v); i < n; i++) {
+        fs |= v[i] == A[A_FULLSCREEN];
+        maxVert |= v[i] == A[A_MAXVERT];
+        maxHorz |= v[i] == A[A_MAXHORZ];
+    }
+    bool maximized = maxVert && maxHorz;
     bool onBorderlessKill = matches(win, &killCompBorderless, false); /* class only: a title can contain anything */
     /* Games in borderless mode (osu!lazer's default) size a plain window to the
        whole screen and never ask the WM for _NET_WM_STATE_FULLSCREEN.  Only the
        -B list opts into geometry-only detection; everything else still needs
-       the EWMH state, so a maximized/tiled window cannot stop the compositor. */
-    if (!fs && !onBorderlessKill) return FS_NO;
-    bool onKillList = matches(win, &killComp, true);
+       the EWMH state, so a merely large window cannot stop the compositor. */
+    if (!fs && !onBorderlessKill && !maximized) return FS_NO;
+    bool onKillList = fs ? matches(win, &killComp, true) : false; /* -K is for fullscreen windows only */
     if (getProp(win, A[A_OPACITY], XA_CARDINAL, v) == 1 && v[0] < OPACITY_OPAQUE) return FS_NO; /* reduced opacity: see-through */
-    if (!onKillList && !onBorderlessKill && matches(win, &pauseExempt, false)) return FS_NO;
+    bool kill = (fs && onKillList) || onBorderlessKill;
+    if (!kill && matches(win, &pauseExempt, false)) return FS_NO;
 
     Window r, child;
     int x, y, rx, ry;
     unsigned ww, hh, bw, depth;
     bool geom = XGetGeometry(d, win, &r, &x, &y, &ww, &hh, &bw, &depth) && XTranslateCoordinates(d, win, root, 0, 0, &rx, &ry, &child);
     bool covers = false;
-    if (geom && onBorderlessKill) {
-        /* Borderless games are still tiled by the WM: allow the gaps/borders and
-           a bar, but require the window to fill at least 95% of the root's area,
-           so a merely large window does not stop the compositor. */
-        covers = rx <= 64 && ry <= 64 && rx + (int)ww >= S.w - 64 && ry + (int)hh >= S.h - 64 &&
-                 (long long)ww * hh >= (long long)S.w * S.h * 95 / 100;
+    if (geom && (onBorderlessKill || (maximized && !fs))) {
+        /* Borderless games and maximized windows are still tiled by the WM: allow
+           the gaps/borders and a bar, but require the window to fill at least 95%
+           of the root's area, so a merely large window does not stop anything. */
+        covers = rx <= MAXIMIZED_GAP && ry <= MAXIMIZED_GAP && rx + (int)ww >= S.w - MAXIMIZED_GAP && ry + (int)hh >= S.h - MAXIMIZED_GAP &&
+                 (long long)ww * hh >= (long long)S.w * S.h * MAXIMIZED_COVER / 100;
     } else if (geom) {
         covers = rx <= COVER_TOL && ry <= COVER_TOL && rx + (int)ww >= S.w - COVER_TOL && ry + (int)hh >= S.h - COVER_TOL;
     }
-    return !covers ? FS_NO : (onKillList || onBorderlessKill) ? FS_KILL : FS_PAUSE;
+    return !covers ? FS_NO : kill ? FS_KILL : FS_PAUSE;
 }
 
 /* compositor */
@@ -767,14 +876,15 @@ static void initCompName(void) {
 }
 
 /* stop the compositor while a -K window is fullscreen, start it again afterwards: one that was running, or one that was configured (-C) but absent when the game
-   started (e.g. chrysanth launched while a fullscreen game was already up); never if one is running again by then. */
+   started (e.g. chrysanth launched while a fullscreen game was already up); never if one is running again by then. The wait for the old process to exit is
+   asynchronous (see updateCompositor), so a slow compositor does not stall the event loop. */
 static void setCompositor(bool stop) {
     static bool told; /* the "nothing to stop" notice is given once, not at every -K window */
     pid_t pids[16];
     nextCompCheck = 0; /* the selection owner is about to change: look again on the next frame */
-    bool wasAbsent = compAbsent;
-    if (!stop) compAbsent = false;
-    if (stop && !compKilled && !compAbsent) {
+    if (stop) {
+        compStartPending = false; /* a pending restart is cancelled */
+        if (compKilled || compAbsent) return;
         if (!compName[0]) { /* unknown: nothing can be stopped, and restarting would spawn a second compositor */
             if (!told) warn("-K window is fullscreen, but the compositor's process name is unknown: nothing to stop (see -N)");
             told = true;
@@ -787,16 +897,68 @@ static void setCompositor(bool stop) {
             told = true;
             return;
         }
+        compAbsent = false;
         for (int i = 0; i < n; i++) kill(pids[i], SIGTERM);
-        for (int i = 0; i < COMP_EXIT_TRIES && findProcs(compName, pids, 1); i++) poll(NULL, 0, COMP_EXIT_POLL_MS); /* a restart must not race its shutdown */
         compKilled = true;
-        info("-K window is fullscreen, stopped %s", compName);
-    } else if (!stop && (compKilled || (wasAbsent && compositor && compName[0]))) {
-        compKilled = false;
-        if (findProcs(compName, pids, 1)) { info("%s is running again, not restarting it", compName); return; }
+        compStopPending = true;
+        compStopUntil = monoSec() + (double)(COMP_EXIT_TRIES * COMP_EXIT_POLL_MS) / 1000.0;
+        nextCompPoll = 0;
+        info("-K window is fullscreen, stopping %s", compName);
+    } else {
+        bool wasAbsent = compAbsent;
+        compAbsent = false;
+        if (!(compKilled || (wasAbsent && compositor && compName[0]))) return;
+        compStartPending = true; /* start it once any pending SIGTERM has taken effect */
+        nextCompPoll = 0;
+    }
+}
+
+/* completes a pending compositor stop/restart without blocking the render loop; polled every COMP_EXIT_POLL_MS */
+static void updateCompositor(double now) {
+    if (!compStopPending && !compStartPending) return;
+    if (now < nextCompPoll) return;
+    nextCompPoll = now + (double)COMP_EXIT_POLL_MS / 1000.0;
+    pid_t pids[1];
+    bool running = compName[0] && findProcs(compName, pids, 1);
+    if (compStopPending) {
+        if (running) {
+            if (now < compStopUntil) return;
+            compStopPending = false;
+            warn("%s did not exit after SIGTERM", compName);
+            if (compStartPending) { compStartPending = false; compKilled = false; info("%s is still running, not restarting it", compName); }
+            return; /* compKilled stays true if a fullscreen -K window is still up */
+        }
+        compStopPending = false;
+        info("%s stopped", compName);
+        if (!compStartPending) return; /* compKilled stays true: restart on fullscreen exit */
+    }
+    if (compStartPending) {
+        if (running) { compStartPending = false; compKilled = false; info("%s is running again, not restarting it", compName); return; }
         const char *cmd = compositor ? compositor : compProc ? compProc : "picom"; /* with no -C: the process -N names, else picom */
         spawn(cmd);
+        compStartPending = false;
+        compKilled = false;
         info("restarting %s: %s", compName, cmd);
+    }
+}
+
+/* clean shutdown: a compositor stop may still be in flight; wait for it, then start the compositor if we owe one */
+static void finishCompositor(void) {
+    pid_t pids[1];
+    if (compStopPending) {
+        for (int i = 0; i < COMP_EXIT_TRIES && compName[0] && findProcs(compName, pids, 1); i++) poll(NULL, 0, COMP_EXIT_POLL_MS);
+        compStopPending = false;
+        if (compName[0] && findProcs(compName, pids, 1)) { compStartPending = false; compKilled = false; }
+    }
+    setCompositor(false);
+    if (compStartPending) {
+        if (!(compName[0] && findProcs(compName, pids, 1))) {
+            const char *cmd = compositor ? compositor : compProc ? compProc : "picom";
+            spawn(cmd);
+            info("restarting %s: %s", compName, cmd);
+        }
+        compStartPending = false;
+        compKilled = false;
     }
 }
 
@@ -822,7 +984,7 @@ static void updateFullscreen(void) {
     }
     int state = fullscreenState(win);
     if (state != lastState) {
-        if (state == FS_NO) info("fullscreen window gone: resuming");
+        if (state == FS_NO) info("fullscreen/maximized window gone: resuming");
         else {
             char cls[128] = "?";
             XClassHint h = {0};
@@ -831,7 +993,7 @@ static void updateFullscreen(void) {
                 if (h.res_name) XFree(h.res_name);
                 if (h.res_class) XFree(h.res_class);
             }
-            info("fullscreen window %s: %s", cls, state == FS_KILL ? "stopping compositor" : "pausing shader");
+            info("fullscreen/maximized window %s: %s", cls, state == FS_KILL ? "stopping compositor" : "pausing shader");
         }
         lastState = state;
     }
@@ -876,6 +1038,9 @@ static void pumpEvents(void) {
             bool on = st == ScreenSaverOn || st == ScreenSaverCycle;
             if (on != saverOn) info("screensaver %s", on ? "on, pausing" : "off");
             saverOn = on;
+        } else if (hasXfixes && ev.type == xfEvBase + XFixesSelectionNotify) {
+            XFixesSelectionNotifyEvent *se = (XFixesSelectionNotifyEvent *)&ev;
+            if (se->selection == aCM) setComposited(se->owner != None);
         }
     }
 }
@@ -884,7 +1049,7 @@ static void pumpEvents(void) {
    The screensaver extension reports the server's idle timeout (and a saver client's window), which is also what xss-lock locks on; a locker started by hand
    (i3lock from a key binding) is neither: its override-redirect window never becomes the active window, and only DPMS blanking ends the rendering behind it. */
 static void initEvents(void) {
-    int rrErr, dpmsEv, dpmsErr, ssErr;
+    int rrErr, dpmsEv, dpmsErr, ssErr, xfErr;
     XSelectInput(d, root, PropertyChangeMask);
     if ((hasRandr = XRRQueryExtension(d, &rrEvBase, &rrErr))) XRRSelectInput(d, root, RRScreenChangeNotifyMask);
     if ((hasSaver = XScreenSaverQueryExtension(d, &ssEvBase, &ssErr))) {
@@ -892,23 +1057,48 @@ static void initEvents(void) {
         XScreenSaverSelectInput(d, root, ScreenSaverNotifyMask);
         saverOn = XScreenSaverQueryInfo(d, root, &si) && (si.state == ScreenSaverOn || si.state == ScreenSaverCycle); /* it may already be on when we start */
     }
+    if ((hasXfixes = XFixesQueryExtension(d, &xfEvBase, &xfErr))) {
+        XFixesSelectSelectionInput(d, root, aCM, XFixesSetSelectionOwnerNotifyMask | XFixesSelectionWindowDestroyNotifyMask | XFixesSelectionClientCloseNotifyMask);
+        setComposited(aCM && XGetSelectionOwner(d, aCM) != None); /* initialize; events keep it current from here on */
+    }
     setupWatch(fragFile);
     hasDpms = DPMSQueryExtension(d, &dpmsEv, &dpmsErr) && DPMSCapable(d);
 }
 
 /* waiting */
+enum { RD_X = 1, RD_WATCH = 2, RD_SIG = 4 }; /* which fds waitEvents() found readable */
 /* The one place the program sleeps: until an X event, a shader file change, a signal or (unless `until` is negative) that monoSec() time. Frame pacing and pausing use it. */
-static void waitEvents(double until) {
+static int waitEvents(double until) {
     struct pollfd pf[3] = {{ConnectionNumber(d), POLLIN, 0}, {ino, POLLIN, 0}, {sfd, POLLIN, 0}}; /* a negative fd is ignored */
-    struct timespec ts = {0}, *timeout = NULL; /* NULL: no deadline */
-    /* events may already sit in Xlib's queue (read by a round trip): the fd won't wake us for them */
-    if (XPending(d)) return;
+    struct timespec ts = {0}, zero = {0}, *timeout = NULL; /* NULL: no deadline */
+    int mask = 0;
+    /* events may already sit in Xlib's queue (read by a round trip): the fd won't wake us for them. Check the other fds with a zero timeout,
+       so a ready file watcher or signal is not missed. */
+    if (XPending(d)) {
+        if (ppoll(pf, 3, &zero, NULL) > 0) {
+            if (pf[1].revents) mask |= RD_WATCH;
+            if (pf[2].revents) mask |= RD_SIG;
+        }
+        return mask | RD_X;
+    }
     if (until >= 0) {
         double dt = until - monoSec();
-        if (dt <= 0) return;
+        if (dt <= 0) {
+            if (ppoll(pf, 3, &zero, NULL) > 0) {
+                if (pf[0].revents) mask |= RD_X;
+                if (pf[1].revents) mask |= RD_WATCH;
+                if (pf[2].revents) mask |= RD_SIG;
+            }
+            return mask;
+        }
         ts = (struct timespec){.tv_sec = (time_t)dt, .tv_nsec = (long)((dt - (time_t)dt) * 1e9)}; timeout = &ts; /* ppoll, not poll: no rounding to milliseconds */
     }
-    ppoll(pf, 3, timeout, NULL);
+    if (ppoll(pf, 3, timeout, NULL) > 0) {
+        if (pf[0].revents) mask |= RD_X;
+        if (pf[1].revents) mask |= RD_WATCH;
+        if (pf[2].revents) mask |= RD_SIG;
+    }
+    return mask;
 }
 
 /* context */
@@ -936,24 +1126,37 @@ static int cfgAttr(GLXFBConfig c, int attr) { int v = 0; glXGetFBConfigAttrib(d,
 
 /* Picks the pixmap-capable, non-multisampled config of the root's depth with the best score: 4 * single-buffered + 2 * no depth/stencil + (same visual as the root),
    and avoids GLX_SLOW_CONFIG / GLX_NON_CONFORMANT_CONFIG unless nothing else fits. Double-buffered configs are drawn to the front buffer. Fills fbcfg and fbDbl;
-   dies if there is none. */
+   dies if there is none. The server filters the configs and one XGetVisualInfo supplies every visual's depth, avoiding per-config round trips. */
 static void pickConfig(VisualID rootVisual) {
-    int n = 0, best = -1000;
-    GLXFBConfig *all = glXGetFBConfigs(d, DefaultScreen(d), &n);
+    int n = 0, nvis = 0, best = -1000;
+    XVisualInfo tmpl = {0}, *vis = XGetVisualInfo(d, VisualNoMask, &tmpl, &nvis);
+    int attrs[] = {GLX_DRAWABLE_TYPE, GLX_PIXMAP_BIT, GLX_RENDER_TYPE, GLX_RGBA_BIT, GLX_SAMPLE_BUFFERS, 0, None};
+    GLXFBConfig *all = glXChooseFBConfig(d, DefaultScreen(d), attrs, &n);
     for (int i = 0; all && i < n; i++) {
         GLXFBConfig c = all[i];
-        if (!(cfgAttr(c, GLX_DRAWABLE_TYPE) & GLX_PIXMAP_BIT) || !(cfgAttr(c, GLX_RENDER_TYPE) & GLX_RGBA_BIT) || cfgAttr(c, GLX_SAMPLE_BUFFERS)) continue;
-        XVisualInfo *vi = glXGetVisualFromFBConfig(d, c);
-        bool fits = vi && vi->depth == wa.depth, isRoot = fits && vi->visualid == rootVisual;
-        if (vi) XFree(vi);
-        int score = 4 * !cfgAttr(c, GLX_DOUBLEBUFFER) + 2 * (!cfgAttr(c, GLX_DEPTH_SIZE) && !cfgAttr(c, GLX_STENCIL_SIZE)) + isRoot;
+        VisualID vid = (VisualID)cfgAttr(c, GLX_VISUAL_ID);
+        bool fits = false, isRoot = false;
+        if (vis) {
+            int depth = -1;
+            for (int j = 0; j < nvis && depth < 0; j++) if (vis[j].visualid == vid) depth = vis[j].depth;
+            fits = depth == wa.depth;
+            isRoot = fits && vid == rootVisual;
+        } else { /* extremely unlikely; fall back to the old per-config lookup */
+            XVisualInfo *vi = glXGetVisualFromFBConfig(d, c);
+            fits = vi && vi->depth == wa.depth;
+            isRoot = fits && vi && vi->visualid == rootVisual;
+            if (vi) XFree(vi);
+        }
+        if (!fits) continue;
+        int dbl = cfgAttr(c, GLX_DOUBLEBUFFER);
+        int score = 4 * !dbl + 2 * (!cfgAttr(c, GLX_DEPTH_SIZE) && !cfgAttr(c, GLX_STENCIL_SIZE)) + isRoot;
         int caveat = cfgAttr(c, GLX_CONFIG_CAVEAT);
         if (caveat == GLX_SLOW_CONFIG || caveat == GLX_NON_CONFORMANT_CONFIG) score -= 100;
-        if (fits && score > best) { best = score; fbcfg = c; }
+        if (score > best) { best = score; fbcfg = c; fbDbl = dbl; }
     }
+    if (vis) XFree(vis);
     if (all) XFree(all);
     if (!fbcfg) die("no GLX framebuffer config can render into a pixmap of the root's depth");
-    fbDbl = cfgAttr(fbcfg, GLX_DOUBLEBUFFER);
     info("GLX config 0x%x (%s)", cfgAttr(fbcfg, GLX_FBCONFIG_ID), fbDbl ? "double-buffered, front buffer" : "single-buffered");
 }
 
@@ -983,9 +1186,10 @@ static const struct { char opt; const char *key, *arg, *help; } options[] = {
     {'s', "speed", "x", "Animation speed multiplier (default 1)"},
     {'r', "scale", "x", "Render scale [0.N - 1] (default 1)."},
     {'F', "fps", "n", "Target fps, 0.01 - 1000 (default 30)"},
+    {'D', "dynamic_scale", "on|off", "Lower the render scale automatically when the shader cannot keep up (default off)"},
     {'T', "time_wrap", "n", "Wrap shader time back to 0 every n seconds (default: never). A float uniform gets coarse as time grows (steps of 15 ms after 1.5 days, 60 ms after 6); wrapping avoids that, but jumps unless the shader is periodic in n"},
     {0, NULL, NULL, "Window rules"},
-    {'k', "fullscreen_pause_exceptions", "class", "Fullscreen pause exceptions: these windows don't pause the shader (comma-separated; * and ? are wildcards)"},
+    {'k', "fullscreen_pause_exceptions", "class", "Fullscreen and maximized pause exceptions: these windows don't pause the shader (comma-separated; * and ? are wildcards)"},
     {'K', "fullscreen_kill_compositor", "name", "Fullscreen kill compositor: windows whose WM_CLASS or title (WM_NAME) matches; while one is fullscreen the compositor is stopped, and restarted after (comma-separated; * and ? are wildcards)"},
     {'B', "fullscreen_kill_compositor_borderless", "class", "Borderless kill compositor: windows whose WM_CLASS matches and that cover the screen count even without _NET_WM_STATE_FULLSCREEN (games in borderless mode, e.g. osu!lazer)"},
     {'C', "compositor", "cmd", "Compositor command: run at startup and after -K; its first word is the process -K stops, unless -N says otherwise (default: picom)"},
@@ -1006,6 +1210,12 @@ static double parseNum(const char *s, const char *opt) {
     double v = strtod(s, &end);
     if (end == s || *end || !isfinite(v)) die("bad number for %s: %s", opt, s); /* "nan" and "inf" parse as numbers, too: they would freeze time or make the frame period 0 */
     return v;
+}
+static bool parseBool(const char *s, const char *opt) {
+    if (!strcasecmp(s, "on") || !strcasecmp(s, "true") || !strcmp(s, "1")) return true;
+    if (!strcasecmp(s, "off") || !strcasecmp(s, "false") || !strcmp(s, "0")) return false;
+    die("bad boolean for %s: %s (use on or off)", opt, s);
+    return false;
 }
 static char *trim(char *s) { /* in place: drops blanks at both ends */
     while (*s == ' ' || *s == '\t') s++;
@@ -1086,8 +1296,9 @@ static void setOption(int opt, char *val, const char *what) {
     switch (opt) {
     case 'f': free(shaderPath); shaderPath = expandHome(val); break;
     case 's': speed = parseNum(val, what); break;
-    case 'r': scale = parseNum(val, what); break;
+    case 'r': scale = scaleMax = parseNum(val, what); break;
     case 'F': fps = parseNum(val, what); break;
+    case 'D': dynamicScale = parseBool(val, what); break;
     case 'T': wrapSec = parseNum(val, what); break;
     case 'q': quiet = true; break;
     case 'k': addCsv(&pauseExempt, val); break;
@@ -1286,11 +1497,12 @@ int main(int argc, char **argv) {
 
     /* running shader time is accumulated frame by frame, so a pause simply adds nothing */
     double shaderT = 0, lastNow = -1; unsigned long frameNo = 0;
+    int ready = RD_WATCH | RD_SIG; /* fds waitEvents() found ready: only drain those */
 
     while (!quitFlag) {
         pumpEvents();
-        drainWatch();
-        drainSignals();
+        if (ready & RD_WATCH) drainWatch();
+        if (ready & RD_SIG) drainSignals();
         if (quitFlag) break;
         if (dirtyScreen) { dirtyScreen = false; updateScreen(); }
         if (reloadFlag) { reloadFlag = false; reloadShader(); }
@@ -1299,27 +1511,51 @@ int main(int argc, char **argv) {
         double now = monoSec();
         updateBlanked(now);
         updateComposited(now);
-        /* paused: block until an X event, a file change or a signal (blank: also the next DPMS check); the first frame after is due at once */
-        if (fsPaused || saverOn || blanked) { lastNow = -1; nextT = 0; waitEvents(fsPaused || saverOn ? -1 : nextDpmsT); continue; }
+        updateCompositor(now);
+        bool compPending = compStopPending || compStartPending;
+        /* paused: block until an X event, a file change or a signal (blank: also the next DPMS check; compositor: its next poll); the first frame after is due at once */
+        if (fsPaused || saverOn || blanked) {
+            lastNow = -1; nextT = 0;
+            ready = waitEvents(compPending ? nextCompPoll : (fsPaused || saverOn) ? -1 : nextDpmsT);
+            continue;
+        }
+        /* a static shader has nothing left to do: sleep until something changes the surface or the program */
+        if (dynKind == DYN_NONE && S.announced && !needRender) {
+            lastNow = -1; nextT = 0;
+            ready = waitEvents(compPending ? nextCompPoll : !hasXfixes ? nextCompCheck : -1);
+            continue;
+        }
         /* not due yet: sleep, but wake for events and reloads */
-        if (now < nextT) { waitEvents(nextT); continue; }
+        if (now < nextT) {
+            double wake = nextT;
+            if (compPending && nextCompPoll < wake) wake = nextCompPoll;
+            if (!hasXfixes && nextCompCheck < wake) wake = nextCompCheck;
+            ready = waitEvents(wake);
+            continue;
+        }
 
         double period = 1.0 / fps, real = lastNow < 0 ? period : now - lastNow;
         double dt = fmin(real, fmax(STALL_MIN_SEC, STALL_PERIODS * period)); /* after a stall the animation goes on, it doesn't jump */
         if (lastNow >= 0) shaderT += dt * speed; /* the first frame, and the first after a pause, must not advance time */
         if (wrapSec > 0 && fabs(shaderT) >= wrapSec) shaderT = fmod(shaderT, wrapSec); /* -T: keeps the float uniform fine-grained on a wallpaper that runs for weeks */
         lastNow = now;
+        double r0 = monoSec();
         renderFrame(shaderT, dt, frameNo++);
         publish();
+        needRender = false;
+        double after = monoSec();
+        adaptScale(after - r0, period, after);
+        /* iDate only changes once a second; everything else follows fps */
+        if (dynKind == DYN_DATE) period = fmax(period, 1.0);
         /* absolute deadlines keep the rate steady; more than a frame behind (or the first frame after a pause): resync to one frame from now, no catch-up burst */
         nextT += period;
-        double after = monoSec();
         if (after - nextT > period) nextT = after + period;
+        ready = RD_WATCH | RD_SIG; /* also check signals and reloads during overload */
     }
 
     /* clean shutdown: the live pixmap dies with us, so leave a still of the last frame as the wallpaper */
     leaveStill();
-    setCompositor(false); /* after leaveStill, so a restarted picom finds the wallpaper; exiting while a -K window is fullscreen must not leave the desktop without picom */
+    finishCompositor(); /* after leaveStill, so a restarted picom finds the wallpaper; exiting while a -K window is fullscreen must not leave the desktop without picom */
     surfaceDestroy();
     glXDestroyContext(d, ctx);
     XCloseDisplay(d);

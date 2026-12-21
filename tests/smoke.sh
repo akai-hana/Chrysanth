@@ -18,6 +18,7 @@ run() { env -u DISPLAY "$bin" "$@" 2>&1; }
 out=$(run -h); code=$?
 expect_code "help exits 0" 0 "$code"
 expect_has "help lists -f" "$out" "-f path"
+expect_has "help lists -D" "$out" "-D on|off"
 expect_has "help points to README" "$out" "README.md"
 
 out=$(run -c "$here/fixtures/lists.conf"); code=$?
@@ -48,9 +49,23 @@ out=$(run -c "$here/fixtures/empty.conf"); code=$?
 expect_code "missing shader exits 1" 1 "$code"
 expect_has "missing shader prints usage" "$out" "use: chrysanth"
 
+out=$(run -c "$here/fixtures/empty.conf" -f "$here/fixtures/gles.frag" -D maybe); code=$?
+expect_code "bad boolean exits 1" 1 "$code"
+expect_has "bad boolean names option" "$out" "bad boolean for -D"
+
+out=$(run -c "$here/fixtures/empty.conf" -f "$here/fixtures/gles.frag" -D on); code=$?
+expect_code "valid boolean option runs up to display" 1 "$code"
+expect_has "valid boolean option reaches display" "$out" "cannot open display"
+
+out=$(run -c "$here/fixtures/bool.conf" -f "$here/fixtures/gles.frag"); code=$?
+expect_code "boolean config key runs up to display" 1 "$code"
+expect_has "boolean config key reaches display" "$out" "cannot open display"
+
 if [ -n "${DISPLAY:-}" ]; then
     render() {
-        "$bin" -c "$here/fixtures/empty.conf" -f "$1" -q &
+        label=$1; shift
+        shader=$1; shift
+        "$bin" -c "$here/fixtures/empty.conf" -f "$shader" -q "$@" &
         pid=$!
         sleep 1
         if kill -0 "$pid" 2>/dev/null; then
@@ -59,10 +74,11 @@ if [ -n "${DISPLAY:-}" ]; then
         else
             wait "$pid"; code=$?
         fi
-        expect_code "$2" 0 "$code"
+        expect_code "$label" 0 "$code"
     }
-    render "$root/shaders/test/test-solid-color.frag" "renders under X"
-    render "$here/fixtures/gles.frag" "renders a GLES Shadertoy shader under X"
+    render "renders under X" "$root/shaders/test/test-solid-color.frag"
+    render "renders a GLES Shadertoy shader under X" "$here/fixtures/gles.frag"
+    render "renders an animated shader with dynamic scaling under X" "$here/fixtures/animated.frag" -D on -F 10
 else
     printf 'skip render test (DISPLAY is unset)\n'
 fi

@@ -1,6 +1,6 @@
 CC ?= cc
 CFLAGS ?= -O3 -flto -Wall -Wextra -std=c11
-LDLIBS = -lX11 -lXrandr -lXext -lXss -lGL -lm
+LDLIBS = -lX11 -lXrandr -lXext -lXfixes -lXss -lGL -lm
 
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin

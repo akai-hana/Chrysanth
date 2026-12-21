@@ -12,7 +12,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libx11-dev libxrandr-dev libxext-dev libxss-dev libgl1-mesa-dev xvfb xauth
+          sudo apt-get install -y build-essential libx11-dev libxrandr-dev libxext-dev libxfixes-dev libxss-dev libgl1-mesa-dev xvfb xauth
       - name: Build
         run: make
       - name: Test
