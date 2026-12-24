@@ -1,12 +1,14 @@
-/* ~>[^=-| chrysanth.c >-***<> */ 
-/* X11 shader render wallpaper */
-
-/* build: make   (links -lX11 -lXrandr -lXext -lXfixes -lXss -lGL -lm)
- * usage: chrysanth -f shader.frag [options]; (-h, --help)
+/* ~>[^=-| chrysanth.c >-***<> */
+/* X11 shader render wallpaper
  *
- * The shader is rendered directly into X11's root background's GLX pixmap.
- * Rendering pauses while an opaque window covering the whole root is fullscreen
- * or maximized, while the X screensaver is on, and while DPMS has the monitor blanked.
+ * The shader renders directly into the X11 root background's GLX pixmap.
+ * Rendering pauses while an opaque fullscreen/maximized window covers the
+ * root, while the X screensaver is on, and while DPMS has the monitor blanked.
+ *
+ * Layout (in file order): constants and state, process/X11 helpers, shaders,
+ * surface and rendering, root wallpaper, window rules, compositor control,
+ * events and waiting, GL setup, options/config, shader selection/wrapper,
+ * command line and main loop.
  */
 
 #define _GNU_SOURCE
@@ -44,8 +46,10 @@
 #include <GL/gl.h>
 #include <GL/glx.h>
 
-/* messages go to stderr with a "chrysanth: " prefix: warn() is for what went wrong, info() for what is merely going on (-q silences it); both have the printf format check.
-   die() also exits with status 1 (exit() is noreturn). */
+/* Diagnostics go to stderr with a "chrysanth: " prefix. warn() reports
+ * failures, info() reports routine activity and is silenced by -q, and die()
+ * reports a fatal error and exits with status 1. warn() carries the printf
+ * format check; info() and die() inherit it through their expansions. */
 static bool quiet; /* -q */
 static void __attribute__((format(printf, 1, 2))) warn(const char *fmt, ...) {
     va_list ap;
@@ -64,62 +68,61 @@ static void __attribute__((format(printf, 1, 2))) warn(const char *fmt, ...) {
 #define COMM_LEN 15           /* longest process name in /proc/<pid>/stat (the kernel's comm) */
 #define EXE_PATH_MAX 4096     /* buffer for this binary's path */
 #define MAX_XERRORS_SHOWN 8   /* X protocol errors printed (all are counted) */
-#define DPMS_POLL_SEC 1.0     /* how often the DPMS state is looked at: Xlib has no event for it */
-#define COMP_EXIT_TRIES 50    /* after SIGTERM, the compositor's exit is awaited this many times... */
-#define COMP_EXIT_POLL_MS 20  /* ...this many milliseconds apart */
-#define STALL_MIN_SEC 0.25    /* after a stall a frame's dt is capped at max(this, STALL_PERIODS frame periods) */
+#define DPMS_POLL_SEC 1.0     /* how often DPMS is polled: Xlib has no event for it */
+#define COMP_EXIT_TRIES 50    /* after SIGTERM, wait this many polls for the compositor to exit... */
+#define COMP_EXIT_POLL_MS 20  /* ...spaced this many milliseconds apart */
+#define STALL_MIN_SEC 0.25    /* after a stall, cap a frame's dt at max(this, STALL_PERIODS frame periods) */
 #define STALL_PERIODS 4.0
 #define OPACITY_OPAQUE 0xffffffffUL /* _NET_WM_WINDOW_OPACITY of a fully opaque window */
-#define COVER_TOL 2                /* pixels of WM border/gap tolerated when deciding that a window covers the root */
-#define FPS_MIN 0.01               /* the accepted frame rates (-F): the period 1/fps must stay a sane number of seconds... */
+#define COVER_TOL 2                /* pixels of WM border/gap tolerated for a fullscreen cover */
+#define FPS_MIN 0.01               /* accepted frame rates (-F): keeps 1/fps sane... */
 #define FPS_MAX 1000.0
-#define SPEED_MAX 1e6              /* ...and |speed| (-s) small enough that shader time and the float uniform made from it never overflow */
+#define SPEED_MAX 1e6              /* ...and keeps shader time and its float uniform from overflowing */
 #define MAXIMIZED_GAP 64           /* pixels of WM chrome/panel tolerated around a maximized window */
-#define MAXIMIZED_COVER 95         /* a maximized window must cover this percentage of the root's area */
+#define MAXIMIZED_COVER 95         /* percentage of the root's area a maximized window must cover */
 #define DYN_SCALE_MIN 0.1          /* automatic scaling (-D) never renders below this fraction of the root */
 #define DYN_SCALE_DOWN 0.85        /* ...drops by this factor when frames are consistently late... */
-#define DYN_SCALE_UP 1.1           /* ...and climbs back by this factor when there is headroom */
+#define DYN_SCALE_UP 1.1           /* ...and rises by this factor when there is headroom */
 #define DYN_SLOW_FRAMES 5          /* late frames in a row before the scale drops */
-#define DYN_FAST_FRAMES 120        /* fast frames in a row before it climbs */
+#define DYN_FAST_FRAMES 120        /* fast frames in a row before it rises */
 #define DYN_COOLDOWN 1.0           /* seconds between automatic scale changes */
 #define DYN_BUSY 0.85              /* a frame this close to the target period counts as late */
-#define DYN_IDLE 0.50              /* a frame this far below it counts as headroom */
+#define DYN_IDLE 0.50              /* a frame this far below it counts as idle */
 
+/* A growable list of borrowed string pointers. */
 typedef struct { const char **v; int n; } StrList;
 static void listAdd(StrList *l, const char *item) {
     if (!(l->v = realloc(l->v, (l->n + 1) * sizeof *l->v))) die("out of memory");
     l->v[l->n++] = item;
 }
 
-/* state */
-static bool quitFlag, reloadFlag; /* set in the main loop (signalfd, file watch): no signal handlers */
-static int sfd = -1;             /* signalfd for SIGINT/SIGTERM/SIGHUP/SIGUSR1, which are blocked */
-static sigset_t origMask;        /* the signal mask we started with: children get it back */
-static int xerrors;              /* X protocol errors seen so far (counted, never fatal) */
-static bool xerrQuiet;           /* they are expected right now (context probing): counted, not printed */
-static bool hasXfixes;           /* XFIXES selection events keep `composited` current without polling */
-static int xfEvBase;             /* the first event number of the XFIXES extension */
+static char *dupStr(const char *s) { char *d = strdup(s); if (!d) die("out of memory"); return d; }
+static char *dupStrn(const char *s, size_t n) { char *d = strndup(s, n); if (!d) die("out of memory"); return d; }
 
-static char *shaderPath, *compositor, *wrapCmd; /* shaderPath: -f, a shader file or a directory of them; wrapCmd: -W, chrysanth re-executes itself under it */
-static const char *fragFile; /* the shader file actually loaded: the candidate that compiled (see resolveShader), reloaded and watched */
-static double speed = 1.0, scale = 1.0, scaleMax = 1.0, fps = 30.0; /* doubles, so that no setting can overflow a float on its way in (see checkSettings for the ranges) */
-static double wrapSec; /* -T: shader time goes back to 0 after this many seconds; 0: it never does */
-static bool dynamicScale; /* -D: lower the render scale automatically when the shader cannot keep up */
-static double dynScaleNext; /* monoSec() time of the next automatic scale change */
-static int dynSlow, dynFast; /* consecutive late / early frames */
-static StrList pauseExempt; /* -k fullscreen_pause_exceptions: WM_CLASS names whose fullscreen windows are see-through */
-static StrList killComp; /* -K fullscreen_kill_compositor: WM_CLASS names; while one is fullscreen, the compositor is stopped */
-static StrList killCompBorderless; /* -B fullscreen_kill_compositor_borderless: windows that count as fullscreen from geometry alone (games in borderless mode) */
-static char *compProc; /* -N: the compositor's process name, when it cannot be guessed from -C */
-static char compName[64] = "picom"; /* the process name -K stops and the already-running check looks for: -N, else guessed from -C (see initCompName); empty: unknown, both are off */
-static bool compAbsent, compKilled; /* -K window up but no compositor running (nothing to restart) / we stopped it and owe it a restart */
-static bool compStopPending, compStartPending; /* SIGTERM was sent and its exit is awaited / the compositor should be (re)started once it is gone */
-static double compStopUntil, nextCompPoll; /* when to stop waiting for the exit / when to look at /proc again */
+/* ===== Settings (filled from the config file and command line) ===== */
+static char *shaderPath; /* -f: shader file or directory of .frag files */
+static char *compositor; /* -C: compositor command */
+static char *wrapCmd;    /* -W: wrapper command to re-exec ourselves under */
+static double speed = 1.0, scale = 1.0, scaleMax = 1.0, fps = 30.0; /* doubles so no setting overflows a float on the way in (see checkSettings) */
+static double wrapSec;     /* -T: wrap shader time to 0 after this many seconds; 0: never */
+static bool dynamicScale;  /* -D: lower the render scale automatically when the shader cannot keep up */
+static StrList pauseExempt;       /* -k: WM_CLASS names whose fullscreen windows don't pause the shader */
+static StrList killComp;          /* -K: WM_CLASS/title names whose fullscreen windows stop the compositor */
+static StrList killCompBorderless; /* -B: WM_CLASS names detected as fullscreen from geometry alone */
+static char *compProc;     /* -N: compositor process name when it cannot be guessed from -C */
+static char compName[64] = "picom"; /* process -K stops and the already-running check looks for: -N, else guessed from -C (see initCompName); empty: unknown, both off */
+
+/* ===== Runtime state ===== */
+static bool quitFlag, reloadFlag; /* set in the main loop (signalfd, file watch): no signal handlers */
+static int sfd = -1;              /* signalfd for SIGINT/SIGTERM/SIGHUP/SIGUSR1, which are blocked */
+static sigset_t origMask;         /* signal mask we started with: children get it back */
+static int xerrors;               /* X protocol errors seen so far (counted, never fatal) */
+static bool xerrQuiet;            /* expected right now (context probing): counted, not printed */
 
 static Display *d;
-static Window root, watched; /* watched: the active window whose state changes wake us up */
+static Window root, watched; /* watched: active window whose state changes wake us up */
 static XWindowAttributes wa;
-/* the atoms we use: A[] is filled from atomNames[] (_XROOTPMAP_ID, ESETROOT_PMAP_ID: what picom reads) */
+/* Atoms in A[] are filled from atomNames[]; _XROOTPMAP_ID and ESETROOT_PMAP_ID are what picom reads. */
 enum { A_ACTIVE, A_STATE, A_FULLSCREEN, A_MAXVERT, A_MAXHORZ, A_OPACITY, A_ROOTPMAP, A_ESETPMAP, A_NETNAME, A_UTF8, A_COUNT };
 static char *atomNames[A_COUNT] = {
     [A_ACTIVE] = "_NET_ACTIVE_WINDOW", [A_STATE] = "_NET_WM_STATE", [A_FULLSCREEN] = "_NET_WM_STATE_FULLSCREEN",
@@ -127,26 +130,38 @@ static char *atomNames[A_COUNT] = {
     [A_ROOTPMAP] = "_XROOTPMAP_ID", [A_ESETPMAP] = "ESETROOT_PMAP_ID", [A_NETNAME] = "_NET_WM_NAME", [A_UTF8] = "UTF8_STRING",
 };
 static Atom A[A_COUNT];
-static GLXContext ctx;
-static GLXFBConfig fbcfg; /* the config of `ctx` and of the GLX pixmap */
-static bool fbDbl;        /* it is double-buffered: frames are drawn to the front buffer */
-static int rrEvBase;         /* the first event number of the XRandR extension */
-static bool hasRandr, dirtyFs = true, dirtyScreen, fsPaused, fsKill; /* fsKill: a -K window is fullscreen, so the compositor must not be started */
-static bool hasDpms, blanked; /* DPMS is usable / the monitor is blanked (standby, suspend, off) */
-static int ssEvBase;          /* the first event number of the MIT-SCREEN-SAVER extension */
-static bool hasSaver, saverOn; /* it is usable / the X screensaver is on: the idle timeout (xset s) has struck, which is also what xss-lock hears and locks the screen on */
-static double nextDpmsT, nextCompCheck, nextT; /* monoSec() time of the next DPMS / compositor check / at which the next frame is due */
-static Atom aCM;          /* _NET_WM_CM_Sn: the selection an EWMH compositor owns while it is running */
-static bool composited;   /* ... and whether it currently has an owner */
-static unsigned prog;    /* the current shader program */
-enum { DYN_NONE, DYN_DATE, DYN_ANIM }; /* what can change the shader's output: nothing, only iDate (1 Hz), or time/frame (at fps) */
-static int dynKind = DYN_ANIM;
-static bool needRender = true; /* the current surface/program has not been drawn yet */
-static StrList cands;    /* shader files to try, in order */
-static int ino = -1;          /* inotify fd watching the shader's directory (-1: no reload on save) */
-static const char *watchName; /* the shader's file name, without its directory */
 
-/* everything whose size depends on the screen resolution */
+static bool hasXfixes; /* XFIXES selection events keep `composited` current without polling */
+static int xfEvBase;   /* first event number of the XFIXES extension */
+static Atom aCM;       /* _NET_WM_CM_Sn: selection owned by the running EWMH compositor */
+static bool composited; /* ...and whether it currently has an owner */
+
+static int rrEvBase;  /* first event number of the XRandR extension */
+static bool hasRandr, dirtyFs = true, dirtyScreen, fsPaused, fsKill; /* fsKill: a -K window is fullscreen, so the compositor must not be started */
+static bool hasDpms, blanked; /* DPMS is usable / monitor is blanked (standby, suspend, off) */
+static int ssEvBase;  /* first event number of the MIT-SCREEN-SAVER extension */
+static bool hasSaver, saverOn; /* usable / screensaver is on: the idle timeout (xset s) struck, which is also what xss-lock locks on */
+static double nextDpmsT, nextCompCheck, nextT; /* monoSec() times: next DPMS poll / compositor check / next frame due */
+
+static GLXContext ctx;
+static GLXFBConfig fbcfg; /* config of `ctx` and of the GLX pixmap */
+static bool fbDbl;        /* double-buffered: draw to the front buffer */
+static unsigned prog;     /* current shader program */
+enum { DYN_NONE, DYN_DATE, DYN_ANIM }; /* what can change the output: nothing, only iDate (1 Hz), or time/frame (at fps) */
+static int dynKind = DYN_ANIM;
+static bool needRender = true; /* current surface/program has not been drawn yet */
+static double dynScaleNext;    /* monoSec() time of the next automatic scale change */
+static int dynSlow, dynFast;   /* consecutive late / early frames */
+static const char *fragFile;   /* shader file actually loaded: the candidate that compiled (see resolveShader), reloaded and watched */
+static StrList cands;          /* shader files to try, in order */
+static int ino = -1;           /* inotify fd watching the shader's directory (-1: no reload on save) */
+static const char *watchName;  /* shader's file name without its directory */
+
+static bool compAbsent, compKilled; /* -K window up but no compositor running / we stopped it and owe a restart */
+static bool compStopPending, compStartPending; /* SIGTERM sent, awaiting exit / start again once it is gone */
+static double compStopUntil, nextCompPoll; /* when to stop waiting for exit / when to check /proc again */
+
+/* Everything whose size depends on the screen resolution. */
 static struct Surface {
     int w, h, rw, rh; /* root size, render size (root * scale) */
     bool announced;   /* the root properties already point at pm (see publish) */
@@ -155,36 +170,35 @@ static struct Surface {
     unsigned fbo, rb; /* offscreen target when rendering below full size; 0: the shader renders straight into the pixmap */
 } S;
 
+/* ===== Process and X11 helpers ===== */
 static double monoSec(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 
-/* run a shell command in the background, never waited for (SIGCHLD is ignored) */
+/* Run a shell command in the background; it is never waited for (SIGCHLD is ignored). */
 static void spawn(const char *cmd) {
     pid_t pid = fork();
     if (pid < 0) { warn("cannot start %s: %s", cmd, strerror(errno)); return; }
     if (pid) return;
-    sigprocmask(SIG_SETMASK, &origMask, NULL); /* a blocked mask and an ignored SIGCHLD both survive exec */
+    sigprocmask(SIG_SETMASK, &origMask, NULL); /* blocked mask and ignored SIGCHLD both survive exec */
     signal(SIGCHLD, SIG_DFL);
-    setsid(); /* a session and process group of its own: a Ctrl-C or terminal hangup meant for us must not take the compositor down too */
-    /* -W sets DRI_PRIME for our own shader (e.g. DRI_PRIME=1 for the iGPU).
-       A child that picks its own GPU must not inherit it: on the iGPU picom's
-       EGL backend has no EGL_KHR_image_pixmap and its GLX backend no
-       GLX_EXT_texture_from_pixmap, so it would exit at startup.  A compositor
-       command that wants a specific GPU still sets DRI_PRIME itself. */
+    setsid(); /* own session/process group: Ctrl-C or a terminal hangup must not take the compositor down */
+    /* -W may set DRI_PRIME for our shader. A child that picks its own GPU must not inherit it: picom's EGL backend has no EGL_KHR_image_pixmap
+       and its GLX backend no GLX_EXT_texture_from_pixmap on the iGPU, so it would exit at startup. A compositor command that wants a GPU sets it itself. */
     unsetenv("DRI_PRIME");
-    /* it must not read our terminal or hold our stdout pipe open; stderr stays, so a compositor that fails at startup can say why */
-    if (!freopen("/dev/null", "r", stdin) || !freopen("/dev/null", "w", stdout)) { /* best effort */ }
-    if (d) close(ConnectionNumber(d)); /* not FD_CLOEXEC on every libX11: the compositor must not keep our X client (and its resources) alive */
+    /* No terminal input or stdout pipe; stderr stays so a compositor that fails at startup can say why. */
+    if (!freopen("/dev/null", "r", stdin)) { /* best effort */ }
+    if (!freopen("/dev/null", "w", stdout)) { /* best effort */ }
+    if (d) close(ConnectionNumber(d)); /* not CLOEXEC on every libX11: the compositor must not keep our X client alive */
     execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
     warn("cannot run %s: %s", cmd, strerror(errno));
     _exit(127);
 }
 
-/* X errors are never fatal (windows vanish mid-query, GLX probing may fail): they are counted for the surface and context setup to compare, and the first MAX_XERRORS_SHOWN are printed.
-   The exception is BadWindow, the everyday result of asking about a window that has just closed: it is neither counted nor printed. */
+/* X errors are never fatal (windows vanish mid-query, GLX probing may fail): count them for setup to compare, and print the first MAX_XERRORS_SHOWN.
+   BadWindow is the everyday result of asking about a window that just closed: neither counted nor printed, so it doesn't use up the print budget. */
 static int onXError(Display *dpy, XErrorEvent *e) {
     static int shown;
     char text[128];
-    if (e->error_code == BadWindow) return 0; /* a window we were asking about has just closed (the active window, mostly): routine, and not worth one of the MAX_XERRORS_SHOWN, which would leave real errors unprinted */
+    if (e->error_code == BadWindow) return 0;
     xerrors++;
     if (xerrQuiet || shown >= MAX_XERRORS_SHOWN) return 0;
     shown++;
@@ -201,7 +215,8 @@ static void drainSignals(void) {
     }
 }
 
-/* The signals are blocked and read from a signalfd, so one arriving between a flag check and the poll cannot be missed: it just makes the fd readable. */
+/* Block the handled signals and read them from a signalfd, so a signal arriving between a flag check and the poll just makes the fd readable
+   and cannot be missed. No signal handlers run. */
 static void setupSignals(void) {
     static const int sigs[] = {SIGINT, SIGTERM, SIGHUP, SIGUSR1};
     sigset_t blocked; sigemptyset(&blocked);
@@ -213,15 +228,15 @@ static void setupSignals(void) {
 
 static void openDisplay(void) {
     if (!(d = XOpenDisplay(NULL))) die("cannot open display");
-    XSetErrorHandler(onXError); /* windows vanish mid-query, GLX probing may fail: none of it is fatal */
+    XSetErrorHandler(onXError);
     root = DefaultRootWindow(d);
     XInternAtoms(d, atomNames, A_COUNT, False, A);
     char cm[32];
-    snprintf(cm, sizeof cm, "_NET_WM_CM_S%d", DefaultScreen(d)); /* the compositor selection: one name per screen */
+    snprintf(cm, sizeof cm, "_NET_WM_CM_S%d", DefaultScreen(d)); /* the compositor selection: one per screen */
     aCM = XInternAtom(d, cm, False);
 }
 
-/* copies the items of a 32-bit window property of type `type` (at most MAX_PROP_ITEMS) into out[]; returns how many, 0 if absent or of another type */
+/* Copy the items of a 32-bit window property of type `type` (at most MAX_PROP_ITEMS) into out[]. Returns how many, or 0 if absent/another type. */
 static int getProp(Window w, Atom a, Atom type, unsigned long out[MAX_PROP_ITEMS]) {
     Atom t; int fmt; unsigned long n = 0, left; unsigned char *p = NULL;
     if (XGetWindowProperty(d, w, a, 0, MAX_PROP_ITEMS, False, type, &t, &fmt, &n, &left, &p) != Success) return 0;
@@ -230,7 +245,8 @@ static int getProp(Window w, Atom a, Atom type, unsigned long out[MAX_PROP_ITEMS
     return (int)n;
 }
 
-/* shaders */
+/* ===== Shaders ===== */
+/* Read a regular file into a NUL-terminated buffer, or return NULL after warning. */
 static char *readFile(const char *path) {
     FILE *f = fopen(path, "rb"); struct stat st; char *s = NULL;
     if (!f) { warn("%s: %s", path, strerror(errno)); return NULL; }
@@ -322,15 +338,29 @@ static bool esVersion(const char *v) {
     return !strncmp(p, "es", 2) && (p[2] == '\0' || p[2] == ' ' || p[2] == '\t' || p[2] == '\r' || p[2] == '/');
 }
 
-/* plain shaders pass through unchanged; Shadertoy shaders (mainImage, no main) get the Shadertoy uniforms and a main() wrapper. *channels: iChannel inputs are used.
-   Everything is looked for in a copy of the source with its comments blanked, so that commented-out code (`// uniform float iTime;`, `// void main`) counts for nothing. */
+/* #extension directives must precede every declaration, so move them above the injected uniforms (a Shadertoy shader may have one).
+   Their original lines are blanked in `body`, keeping every line number intact. */
+static void hoistExtensions(FILE *m, const char *scan, char *body) {
+    for (const char *line = scan; *line;) {
+        const char *nl = strchr(line, '\n'), *p = line + strspn(line, " \t");
+        size_t n = nl ? (size_t)(nl - line) : strlen(line);
+        if (!strncmp(p, "#extension", 10) && (p[10] == ' ' || p[10] == '\t' || p[10] == '\0' || p[10] == '\r')) {
+            fwrite(line, 1, n, m);
+            fputc('\n', m);
+            memset(body + (line - scan), ' ', n);
+        }
+        line = nl ? nl + 1 : line + n;
+    }
+}
+
+/* Plain shaders pass through unchanged; Shadertoy shaders (mainImage, no main) get the Shadertoy uniforms and a main() wrapper.
+   *channels reports whether iChannel inputs are used. Detection scans a comment-blanked copy, so commented-out code counts for nothing. */
 static char *prepareFrag(const char *src, bool *toy, bool *channels) {
-    char *scan = strdup(src);
-    if (!scan) die("out of memory");
+    char *scan = dupStr(src);
     blankComments(scan);
-    *channels = strstr(scan, "iChannel") != NULL; /* iChannel0..3, iChannelTime, iChannelResolution: Shadertoy's texture, buffer and audio inputs, not supported */
-    *toy = findWord(scan, scan, "mainImage") && !findWord(scan, scan, "main"); /* "main" as a whole word: a shader that has one is plain (mainImage does not match) */
-    if (!*toy) { free(scan); return strdup(src); }
+    *channels = strstr(scan, "iChannel") != NULL; /* iChannel0..3, iChannelTime, iChannelResolution: unsupported texture/buffer/audio inputs */
+    *toy = findWord(scan, scan, "mainImage") && !findWord(scan, scan, "main"); /* whole words: mainImage is not main */
+    if (!*toy) { free(scan); return dupStr(src); }
 
     static const char *tail =
         "\nout vec4 wsFragColor;\n"
@@ -340,34 +370,23 @@ static char *prepareFrag(const char *src, bool *toy, bool *channels) {
         "    wsFragColor = vec4(c.rgb, 1.0);\n"
         "}\n";
 
-    char *body = strdup(src), version[128] = "#version 330 core", *v = strstr(scan, "#version"); /* not one inside a comment */
-    if (!body) die("out of memory");
+    char *body = dupStr(src), version[128] = "#version 330 core";
+    char *v = strstr(scan, "#version"); /* comments are blanked, so this is never a commented line */
     if (v) { /* keep the author's version line; blank it in the body so line numbers still match */
-        v = body + (v - scan);
-        char *e = strchr(v, '\n');
-        size_t n = e ? (size_t)(e - v) : strlen(v);
-        snprintf(version, sizeof version, "%.*s", (int)MIN(n, sizeof version - 1), v);
-        memset(v, ' ', n);
+        char *bp = body + (v - scan), *e = strchr(bp, '\n');
+        size_t n = e ? (size_t)(e - bp) : strlen(bp);
+        snprintf(version, sizeof version, "%.*s", (int)MIN(n, sizeof version - 1), bp);
+        memset(bp, ' ', n);
     }
-    /* The context is desktop GL 3.3 core: a GLES #version (Shadertoy's WebGL export) must become a desktop one, or its injected uniforms need a precision
-       statement they do not have. Precision qualifiers themselves are valid (and ignored) in desktop GLSL. */
+    /* The context is desktop GL 3.3 core: a GLES #version (Shadertoy's WebGL export) must become a desktop one, or the injected uniforms
+       would need a precision statement. Precision qualifiers are valid (and ignored) in desktop GLSL. */
     if (esVersion(version)) snprintf(version, sizeof version, "#version 330 core");
+
     char *out = NULL; size_t outLen = 0;
     FILE *m = open_memstream(&out, &outLen);
     if (!m) die("out of memory");
     fprintf(m, "%s\n", version);
-    /* #extension directives must precede every declaration, so hoist them above the injected uniforms (a Shadertoy shader may have one); blanking them in
-       the body keeps every line number intact. */
-    for (char *line = scan; *line;) {
-        char *nl = strchr(line, '\n'), *p = line + strspn(line, " \t");
-        size_t n = nl ? (size_t)(nl - line) : strlen(line);
-        if (!strncmp(p, "#extension", 10) && (p[10] == ' ' || p[10] == '\t' || p[10] == '\0' || p[10] == '\r')) {
-            fwrite(line, 1, n, m);
-            fputc('\n', m);
-            memset(body + (line - scan), ' ', n);
-        }
-        line = nl ? nl + 1 : line + n;
-    }
+    hoistExtensions(m, scan, body);
     for (int i = 0; i < U_COUNT; i++)
         if (!declares(scan, uniDefs[i].name)) fprintf(m, "uniform %s %s;\n", uniDefs[i].type, uniDefs[i].name);
     fprintf(m, "#line 1\n%s%s", body, tail);
@@ -479,14 +498,14 @@ static void setUniforms(double t, double dt, unsigned long frame) {
 
 static void surfaceScale(double ns);
 
-/* makes np the running program; the old one is deleted (at startup there is none: glDeleteProgram ignores 0) */
+/* Make np the running program and delete the old one (glDeleteProgram ignores 0 at startup). */
 static void useProgram(unsigned np) {
     glDeleteProgram(prog);
     prog = np;
     glUseProgram(prog);
     bindUniforms();
     needRender = true;
-    if (dynKind != DYN_ANIM && scale != scaleMax) surfaceScale(scaleMax); /* a static shader should be drawn at full quality */
+    if (dynKind != DYN_ANIM && scale != scaleMax) surfaceScale(scaleMax); /* static shaders should be drawn at full quality */
 }
 
 static void reloadShader(void) {
@@ -496,16 +515,13 @@ static void reloadShader(void) {
     info("shader reloaded");
 }
 
-/* shader file watch */
+/* Watch the shader's directory rather than the file: editors usually replace the file on save. */
 static void setupWatch(const char *path) {
-    char *dir = strdup(path);
-    if (!dir) die("out of memory");
+    char *dir = dupStr(path);
     char *slash = strrchr(dir, '/');
-    watchName = strdup(slash ? slash + 1 : dir);
-    if (!watchName) die("out of memory");
+    watchName = dupStr(slash ? slash + 1 : dir);
     if (slash) *slash = 0;
     ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    /* watch the directory: editors usually replace the file instead of rewriting it */
     if (ino < 0 || inotify_add_watch(ino, !slash ? "." : *dir ? dir : "/", IN_CLOSE_WRITE | IN_MOVED_TO) < 0) {
         warn("inotify (reload on save disabled, SIGUSR1 still works): %s", strerror(errno));
         if (ino >= 0) close(ino);
@@ -524,8 +540,8 @@ static void drainWatch(void) {
         }
 }
 
-/* surface */
-/* below full size: render offscreen, upscale into the pixmap. RGBA8, because GL promises that format can be rendered to (RGB8 it does not) */
+/* ===== Surface and rendering ===== */
+/* Below full size: render to an RGBA8 offscreen target, then upscale into the pixmap. RGBA8 is guaranteed renderable by GL; RGB8 is not. */
 static void fboCreate(void) {
     glGenRenderbuffers(1, &S.rb);
     glGenFramebuffers(1, &S.fbo);
@@ -541,20 +557,34 @@ static void fboDestroy(void) {
     if (S.fbo) { glDeleteFramebuffers(1, &S.fbo); glDeleteRenderbuffers(1, &S.rb); S.fbo = S.rb = 0; }
 }
 
-/* the root-sized pixmap, wrapped as a GLX pixmap that GL renders into (made current here) */
+/* Recreate the offscreen target when rendering below full size; otherwise render straight to the pixmap. */
+static void fboRefresh(void) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    fboDestroy();
+    if (S.rw != S.w || S.rh != S.h) fboCreate();
+}
+
+/* Bind the root pixmap and configure its draw buffer and viewport. */
+static void bindOutput(void) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (fbDbl) glDrawBuffer(GL_FRONT); /* the default framebuffer's draw buffer sticks across binds */
+    glViewport(0, 0, S.rw, S.rh);       /* viewport is context state, not framebuffer state */
+}
+
+static int scaledSize(int px, double sc) { return (int)fmax(px * sc + 0.5, 1); } /* at least 1 pixel */
+
+/* The root-sized pixmap, wrapped as a GLX pixmap that GL renders into (made current here). */
 static void surfaceCreate(int w, int h) {
     S = (struct Surface){.w = w, .h = h};
-    S.rw = (int)fmax(w * scale + 0.5, 1); /* a render size of at least 1 pixel */
-    S.rh = (int)fmax(h * scale + 0.5, 1);
+    S.rw = scaledSize(w, scale);
+    S.rh = scaledSize(h, scale);
     S.pm = XCreatePixmap(d, root, w, h, wa.depth);
     int before = xerrors;
     S.gp = glXCreatePixmap(d, fbcfg, S.pm, NULL);
     XSync(d, False);
     if (!S.gp || xerrors != before || !glXMakeCurrent(d, S.gp, ctx)) die("cannot render into the GLX pixmap");
-    if (S.rw != w || S.rh != h) fboCreate();
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    if (fbDbl) glDrawBuffer(GL_FRONT); /* the default framebuffer's draw buffer sticks across binds */
-    glViewport(0, 0, S.rw, S.rh); /* viewport state is the context's, not the framebuffer's: it needs setting once per surface */
+    fboRefresh();
+    bindOutput();
     needRender = true;
     info("%dx%d, rendering at %dx%d%s", w, h, S.rw, S.rh, S.fbo ? "" : " (no intermediate buffer)");
 }
@@ -562,25 +592,21 @@ static void surfaceCreate(int w, int h) {
 static void surfaceDestroy(void) {
     glFinish();
     fboDestroy();
-    glXMakeCurrent(d, None, NULL); /* the new GLX pixmap gets bound by surfaceCreate */
+    glXMakeCurrent(d, None, NULL); /* surfaceCreate binds the next GLX pixmap */
     glXDestroyPixmap(d, S.gp);
     XFreePixmap(d, S.pm);
     memset(&S, 0, sizeof S);
 }
 
-/* changes the render scale without recreating the root-sized pixmap: only the offscreen target changes */
+/* Change the render scale without recreating the root-sized pixmap: only the offscreen target changes. */
 static void surfaceScale(double ns) {
     if (ns < DYN_SCALE_MIN) ns = DYN_SCALE_MIN;
     if (ns > scaleMax) ns = scaleMax;
-    int rw = (int)fmax(S.w * ns + 0.5, 1), rh = (int)fmax(S.h * ns + 0.5, 1);
+    int rw = scaledSize(S.w, ns), rh = scaledSize(S.h, ns);
     if (rw == S.rw && rh == S.rh) { scale = ns; return; }
     scale = ns; S.rw = rw; S.rh = rh;
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    fboDestroy();
-    if (S.rw != S.w || S.rh != S.h) fboCreate();
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    if (fbDbl) glDrawBuffer(GL_FRONT);
-    glViewport(0, 0, S.rw, S.rh);
+    fboRefresh();
+    bindOutput();
     setResolution();
     needRender = true;
     info("render scale %.2f: %dx%d", scale, S.rw, S.rh);
@@ -619,15 +645,14 @@ static void renderFrame(double run, double dt, unsigned long frame) {
     glXWaitGL(); /* make what GL drew visible to the X server (it waits for GL to finish, no glFinish needed) */
 }
 
-/* wallpaper */
-/* sets a root pixmap property (_XROOTPMAP_ID or ESETROOT_PMAP_ID) to `pm` */
+/* ===== Root wallpaper ===== */
+/* Set a root pixmap property (_XROOTPMAP_ID or ESETROOT_PMAP_ID) to `pm`. */
 static void setPmapProp(Atom prop, Pixmap pm) {
     XChangeProperty(d, root, prop, XA_PIXMAP, 32, PropModeReplace, (unsigned char *)&pm, 1);
 }
 
-/* Is an EWMH compositor (picom, ...) painting the screen? If so, the root window's own contents are hidden: rewriting _XROOTPMAP_ID makes the compositor
-   repaint, so the per-frame XClearWindow (a full-screen copy in the X server) is unnecessary. XFIXES reports ownership changes as they happen; without it
-   the owner is polled once a second, since it can change at any time. */
+/* An EWMH compositor (picom, ...) hides the root window's own contents. Rewriting _XROOTPMAP_ID makes it repaint the root, so per-frame
+   XClearWindow (a full-screen copy in the X server) is unnecessary. XFIXES reports ownership changes; without it, poll once a second. */
 static void setComposited(bool on) {
     if (on == composited) return;
     composited = on;
@@ -697,9 +722,9 @@ static void takeOverRoot(void) {
     XSync(d, False);
 }
 
-/* window rules */
-/* is `s` one of the items of `l`? An item with a * or ? in it is a glob pattern (fnmatch, so `\` quotes: `\[x\]*` matches "[x] ..."); any other item must match exactly.
-   Patterns are for the names that vary: Steam's WM_CLASS steam_app_*, or a title that carries a document name or a score. */
+/* ===== Window rules ===== */
+/* Is `s` one of the items of `l`? Items containing * or ? are fnmatch globs (so `\` quotes); others match exactly.
+   Patterns suit names that vary, like Steam's steam_app_* or a title carrying a document name or score. */
 static bool inList(const StrList *l, const char *s) {
     for (int k = 0; s && k < l->n; k++) {
         const char *item = l->v[k];
@@ -708,7 +733,7 @@ static bool inList(const StrList *l, const char *s) {
     return false;
 }
 
-/* does the window's WM_CLASS (instance or class name) or, with `withTitle`, its title (_NET_WM_NAME, or the legacy WM_NAME) match one of the items of `l` (see inList)? */
+/* Does the window's WM_CLASS (instance or class) or, with `withTitle`, its title (_NET_WM_NAME, else legacy WM_NAME) match `l`? */
 static bool matches(Window win, const StrList *l, bool withTitle) {
     if (!l->n) return false;
     bool hit = false;
@@ -717,61 +742,59 @@ static bool matches(Window win, const StrList *l, bool withTitle) {
     if (hit || !withTitle) return hit;
     Atom t; int fmt; unsigned long n = 0, left; unsigned char *p = NULL; /* the UTF-8 title, _NET_WM_NAME */
     if (XGetWindowProperty(d, win, A[A_NETNAME], 0, 1024, False, A[A_UTF8], &t, &fmt, &n, &left, &p) == Success && t == A[A_UTF8] && p && fmt == 8 && n && strlen((char *)p) == n)
-        hit = inList(l, (char *)p); /* the property is NUL-terminated by Xlib; an embedded NUL must not truncate the match */
+        hit = inList(l, (char *)p); /* Xlib NUL-terminates the property; an embedded NUL must not truncate the match */
     if (p) XFree(p);
     char *legacy = NULL; /* the old WM_NAME */
     if (!hit && XFetchName(d, win, &legacy) && legacy) { hit = inList(l, legacy); XFree(legacy); }
     return hit;
 }
 
-enum { FS_NO, FS_PAUSE, FS_KILL }; /* what a window asks of us: nothing, pausing the shader, or pausing it and stopping the compositor */
+enum { FS_NO, FS_PAUSE, FS_KILL }; /* nothing, pause the shader, or pause and stop the compositor */
 
-/* FS_NO unless the window is fullscreen (or maximized: an opaque maximized window hides the wallpaper too), opaque, covers the whole root
-   (a fullscreen window on one monitor leaves the wallpaper visible on the others) and is not on the -k list: then FS_PAUSE, or FS_KILL when it is
-   a fullscreen window on the -K list, matched by WM_CLASS or by window title (-K wins over -k), or a -B borderless game.  A maximized window
-   only pauses: it must not stop the compositor, so listing e.g. a browser in -K does not kill picom when it is merely maximized. */
+/* Does `win` cover the root? allowChrome tolerates WM borders/gaps and a panel, but then also requires MAXIMIZED_COVER of the root's area. */
+static bool coversRoot(Window win, bool allowChrome) {
+    Window r, child;
+    int x, y, rx, ry;
+    unsigned w, h, bw, depth;
+    if (!XGetGeometry(d, win, &r, &x, &y, &w, &h, &bw, &depth) || !XTranslateCoordinates(d, win, root, 0, 0, &rx, &ry, &child))
+        return false;
+    if (!allowChrome)
+        return rx <= COVER_TOL && ry <= COVER_TOL && rx + (int)w >= S.w - COVER_TOL && ry + (int)h >= S.h - COVER_TOL;
+    return rx <= MAXIMIZED_GAP && ry <= MAXIMIZED_GAP && rx + (int)w >= S.w - MAXIMIZED_GAP && ry + (int)h >= S.h - MAXIMIZED_GAP &&
+           (long long)w * h >= (long long)S.w * S.h * MAXIMIZED_COVER / 100;
+}
+
+/* FS_NO unless the window is fullscreen or maximized, opaque, covers the whole root, and is not on the -k list: then FS_PAUSE, or FS_KILL
+   when a fullscreen window is on the -K list (by WM_CLASS or title; -K wins over -k) or is a -B borderless game. Maximized windows only
+   pause: e.g. listing a browser in -K must not stop the compositor when it is merely maximized. */
 static int fullscreenState(Window win) {
     unsigned long v[MAX_PROP_ITEMS];
     bool fs = false, maxVert = false, maxHorz = false;
     if (!win || win == root) return FS_NO;
 
-    /* the checks are ordered by cost in X round trips: most windows stop at the first, the -k/-K matching and the geometry come last */
+    /* Order checks by X round-trip cost: most windows stop at the first, class matching and geometry come last. */
     for (int i = 0, n = getProp(win, A[A_STATE], XA_ATOM, v); i < n; i++) {
         fs |= v[i] == A[A_FULLSCREEN];
         maxVert |= v[i] == A[A_MAXVERT];
         maxHorz |= v[i] == A[A_MAXHORZ];
     }
     bool maximized = maxVert && maxHorz;
-    bool onBorderlessKill = matches(win, &killCompBorderless, false); /* class only: a title can contain anything */
-    /* Games in borderless mode (osu!lazer's default) size a plain window to the
-       whole screen and never ask the WM for _NET_WM_STATE_FULLSCREEN.  Only the
-       -B list opts into geometry-only detection; everything else still needs
-       the EWMH state, so a merely large window cannot stop the compositor. */
-    if (!fs && !onBorderlessKill && !maximized) return FS_NO;
-    bool onKillList = fs ? matches(win, &killComp, true) : false; /* -K is for fullscreen windows only */
+    bool borderlessKill = matches(win, &killCompBorderless, false); /* class only: a title can contain anything */
+    /* Games in borderless mode (osu!lazer's default) size a plain window to the screen without _NET_WM_STATE_FULLSCREEN. Only -B opts
+       into geometry-only detection; other windows still need the EWMH state, so a merely large window cannot stop the compositor. */
+    if (!fs && !borderlessKill && !maximized) return FS_NO;
+    bool killListed = fs && matches(win, &killComp, true); /* -K is for fullscreen windows only */
     if (getProp(win, A[A_OPACITY], XA_CARDINAL, v) == 1 && v[0] < OPACITY_OPAQUE) return FS_NO; /* reduced opacity: see-through */
-    bool kill = (fs && onKillList) || onBorderlessKill;
+    bool kill = killListed || borderlessKill;
     if (!kill && matches(win, &pauseExempt, false)) return FS_NO;
 
-    Window r, child;
-    int x, y, rx, ry;
-    unsigned ww, hh, bw, depth;
-    bool geom = XGetGeometry(d, win, &r, &x, &y, &ww, &hh, &bw, &depth) && XTranslateCoordinates(d, win, root, 0, 0, &rx, &ry, &child);
-    bool covers = false;
-    if (geom && (onBorderlessKill || (maximized && !fs))) {
-        /* Borderless games and maximized windows are still tiled by the WM: allow
-           the gaps/borders and a bar, but require the window to fill at least 95%
-           of the root's area, so a merely large window does not stop anything. */
-        covers = rx <= MAXIMIZED_GAP && ry <= MAXIMIZED_GAP && rx + (int)ww >= S.w - MAXIMIZED_GAP && ry + (int)hh >= S.h - MAXIMIZED_GAP &&
-                 (long long)ww * hh >= (long long)S.w * S.h * MAXIMIZED_COVER / 100;
-    } else if (geom) {
-        covers = rx <= COVER_TOL && ry <= COVER_TOL && rx + (int)ww >= S.w - COVER_TOL && ry + (int)hh >= S.h - COVER_TOL;
-    }
-    return !covers ? FS_NO : kill ? FS_KILL : FS_PAUSE;
+    /* Borderless games and maximized windows are still tiled by the WM: allow gaps/borders and a bar, but require 95% area. */
+    if (!coversRoot(win, borderlessKill || (maximized && !fs))) return FS_NO;
+    return kill ? FS_KILL : FS_PAUSE;
 }
 
-/* compositor */
-/* Splits an X display name into its address and screen number (a missing screen is 0): ":0" and ":0.0" name the same one. */
+/* ===== Compositor control ===== */
+/* Split an X display name into address and screen number (missing screen is 0): ":0" and ":0.0" name the same screen. */
 static bool displayParts(const char *s, char *addr, size_t size, int *screen) {
     const char *colon = strrchr(s, ':');
     if (!colon) return false;
@@ -802,21 +825,32 @@ static bool sameDisplay(pid_t pid) {
     return false;
 }
 
-/* up to `max` pids of this user's live processes on our display whose name is `name`, from /proc/<pid>/stat ("pid (comm) S ..."):
-   zombies don't count. Done here instead of pgrep/pkill, so that we know synchronously what was running. */
+/* Does /proc/<pid> belong to this user, run a live process named `name`, and use our display? */
+static bool procMatches(const char *pid, const char *name) {
+    char path[320], line[256]; struct stat st;
+    snprintf(path, sizeof path, "/proc/%s", pid);
+    if (stat(path, &st) || st.st_uid != getuid()) return false;
+    snprintf(path, sizeof path, "/proc/%s/stat", pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    bool match = false;
+    if (fgets(line, sizeof line, f)) {
+        char *lp = strchr(line, '('), *rp = lp ? strrchr(lp, ')') : NULL;
+        size_t nameLen = strlen(name);
+        match = lp && rp && rp[1] == ' ' && rp[2] != 'Z' && (size_t)(rp - lp - 1) == nameLen && !memcmp(lp + 1, name, nameLen);
+    }
+    fclose(f);
+    return match && sameDisplay((pid_t)atoi(pid));
+}
+
+/* Up to `max` pids of this user's live processes on our display named `name`, from /proc/<pid>/stat ("pid (comm) S ..."); zombies don't
+   count. Done here instead of pgrep/pkill so we know synchronously what was running. */
 static int findProcs(const char *name, pid_t *pids, int max) {
-    DIR *dir = opendir("/proc"); int n = 0;
+    DIR *dir = opendir("/proc");
+    int n = 0;
     for (struct dirent *e; dir && n < max && (e = readdir(dir));) {
-        char path[320], line[256], *lp, *rp; struct stat st;
-        if (!isdigit((unsigned char)e->d_name[0])) continue;
-        snprintf(path, sizeof path, "/proc/%s", e->d_name);
-        if (stat(path, &st) || st.st_uid != getuid()) continue;
-        snprintf(path, sizeof path, "/proc/%s/stat", e->d_name);
-        FILE *f = fopen(path, "r");
-        if (f && fgets(line, sizeof line, f) && (lp = strchr(line, '(')) && (rp = strrchr(lp, ')')) && rp[1] == ' ' && rp[2] != 'Z' &&
-            (size_t)(rp - lp - 1) == strlen(name) && !memcmp(lp + 1, name, strlen(name)) && sameDisplay((pid_t)atoi(e->d_name)))
-            pids[n++] = (pid_t)atoi(e->d_name);
-        if (f) fclose(f);
+        if (!isdigit((unsigned char)e->d_name[0]) || !procMatches(e->d_name, name)) continue;
+        pids[n++] = (pid_t)atoi(e->d_name);
     }
     if (dir) closedir(dir);
     return n;
@@ -828,6 +862,16 @@ static const struct { const char *name, *valOpts; } wrappers[] = {
     {"env", "uCS"}, {"nice", "n"}, {"setsid", ""}, {"nohup", ""}, {"prime-run", ""}, {"systemd-run", "HMuEp"},
 };
 
+/* Is `base` (of length len) one of the known wrappers? If so, return its value-taking option letters in *valOpts. */
+static bool wrapperOpts(const char *base, size_t len, const char **valOpts) {
+    for (int i = 0; i < ARRAY_LEN(wrappers); i++) {
+        if (len != strlen(wrappers[i].name) || strncmp(base, wrappers[i].name, len)) continue;
+        *valOpts = wrappers[i].valOpts;
+        return true;
+    }
+    return false;
+}
+
 /* Shells are never a compositor's process name: `-C "sh -c '...'"` says nothing about the real one, and -K would stop every shell of the user's. */
 static bool isShell(const char *name) {
     static const char *const shells[] = {"sh", "bash", "dash", "ash", "ksh", "mksh", "zsh", "fish", "csh", "tcsh"};
@@ -836,10 +880,10 @@ static bool isShell(const char *name) {
     return false;
 }
 
-/* The process that -K stops (and that the already-running check looks for) is the one -N names or, failing that, the one the -C command starts: its first word
-   (after leading VAR=value words and the wrappers above, exec included), without the directory and cut to the COMM_LEN characters of a /proc comm name.
-   With neither, picom. A shell is refused (see isShell): the name is then empty, which switches -K and the check off. */
-/* the word at or after p (blanks skipped): its length goes to *n */
+/* The process -K stops (and the already-running check looks for) is the one -N names or the one the -C command starts: its first word after
+   leading VAR=value words, wrappers and exec, without its directory and capped to COMM_LEN like a /proc comm name. With neither, picom.
+   A shell is refused (see isShell): the name becomes empty, switching -K and the check off. */
+/* The word at or after p (blanks skipped); its length goes to *n. */
 static const char *nextWord(const char *p, size_t *n) { p += strspn(p, " \t"); *n = strcspn(p, " \t"); return p; }
 
 static void initCompName(void) {
@@ -852,18 +896,15 @@ static void initCompName(void) {
     while (p && n) {
         const char *slash = memrchr(p, '/', n), *base = slash ? slash + 1 : p, *vals = NULL; /* /usr/bin/env is env */
         size_t bn = (size_t)(p + n - base);
-        bool skip = p[strcspn(p, "= \t")] == '=' || (bn == 4 && !strncmp(base, "exec", 4)); /* VAR=value, exec */
-        for (int i = 0; i < ARRAY_LEN(wrappers); i++) {
-            if (bn != strlen(wrappers[i].name) || strncmp(base, wrappers[i].name, bn)) continue;
-            skip = true;
-            vals = wrappers[i].valOpts;
-        }
-        if (!skip) { /* the command itself */
+        bool envAssign = p[strcspn(p, "= \t")] == '=';
+        bool execWord = bn == 4 && !strncmp(base, "exec", 4);
+        bool wrapper = wrapperOpts(base, bn, &vals);
+        if (!envAssign && !execWord && !wrapper) { /* the command itself */
             snprintf(compName, sizeof compName, "%.*s", (int)MIN(COMM_LEN, bn), base);
             break;
         }
         p = nextWord(p + n, &n);
-        while (vals && n && *p == '-') { /* a wrapper's options (VAR=value words are skipped by the next rounds) */
+        while (wrapper && n && *p == '-') { /* skip the wrapper's options (and a value when it takes one) */
             bool takesArg = n == 2 && strchr(vals, p[1]);
             p = nextWord(p + n, &n);
             if (takesArg) p = nextWord(p + n, &n);
@@ -913,7 +954,16 @@ static void setCompositor(bool stop) {
     }
 }
 
-/* completes a pending compositor stop/restart without blocking the render loop; polled every COMP_EXIT_POLL_MS */
+/* The command used to (re)start the compositor: -C, else -N, else picom. */
+static const char *compositorCmd(void) { return compositor ? compositor : compProc ? compProc : "picom"; }
+
+static void startCompositorProcess(void) {
+    const char *cmd = compositorCmd();
+    spawn(cmd);
+    info("restarting %s: %s", compName, cmd);
+}
+
+/* Complete a pending compositor stop/restart without blocking the render loop; polled every COMP_EXIT_POLL_MS. */
 static void updateCompositor(double now) {
     if (!compStopPending && !compStartPending) return;
     if (now < nextCompPoll) return;
@@ -934,15 +984,13 @@ static void updateCompositor(double now) {
     }
     if (compStartPending) {
         if (running) { compStartPending = false; compKilled = false; info("%s is running again, not restarting it", compName); return; }
-        const char *cmd = compositor ? compositor : compProc ? compProc : "picom"; /* with no -C: the process -N names, else picom */
-        spawn(cmd);
+        startCompositorProcess();
         compStartPending = false;
         compKilled = false;
-        info("restarting %s: %s", compName, cmd);
     }
 }
 
-/* clean shutdown: a compositor stop may still be in flight; wait for it, then start the compositor if we owe one */
+/* Clean shutdown: a compositor stop may still be in flight; wait for it, then start the compositor if we owe one. */
 static void finishCompositor(void) {
     pid_t pids[1];
     if (compStopPending) {
@@ -952,11 +1000,7 @@ static void finishCompositor(void) {
     }
     setCompositor(false);
     if (compStartPending) {
-        if (!(compName[0] && findProcs(compName, pids, 1))) {
-            const char *cmd = compositor ? compositor : compProc ? compProc : "picom";
-            spawn(cmd);
-            info("restarting %s: %s", compName, cmd);
-        }
+        if (!(compName[0] && findProcs(compName, pids, 1))) startCompositorProcess();
         compStartPending = false;
         compKilled = false;
     }
@@ -972,12 +1016,12 @@ static void startCompositor(void) {
     else spawn(compositor);
 }
 
-/* events */
+/* ===== Events and waiting ===== */
 static void updateFullscreen(void) {
     unsigned long v[MAX_PROP_ITEMS];
     static int lastState; /* one info line per transition, for checking window rules */
     Window win = getProp(root, A[A_ACTIVE], XA_WINDOW, v) == 1 ? v[0] : 0;
-    if (win == root) win = 0; /* a window manager may name the root when nothing has focus: XSelectInput on it would replace our PropertyChangeMask from initEvents, and clear it again when the focus moves on */
+    if (win == root) win = 0; /* some WMs name the root when nothing has focus; selecting input on it would clobber our PropertyChangeMask */
     if (win != watched) { /* follow the active window so its state changes wake us up */
         if (watched) XSelectInput(d, watched, 0);
         if ((watched = win)) XSelectInput(d, win, PropertyChangeMask | StructureNotifyMask);
@@ -1002,7 +1046,7 @@ static void updateFullscreen(void) {
     setCompositor(state == FS_KILL);
 }
 
-/* the screen changed (XRandR): the surface is rebuilt if the root's size did */
+/* The screen changed (XRandR): rebuild the surface if the root's size did. */
 static void updateScreen(void) {
     XGetWindowAttributes(d, root, &wa);
     if (wa.width == S.w && wa.height == S.h) return;
@@ -1012,10 +1056,10 @@ static void updateScreen(void) {
     dirtyFs = true;
 }
 
-/* is the monitor blanked by DPMS? There is no event for it in Xlib, so it is polled. */
+/* Is the monitor blanked by DPMS? Xlib has no event for it, so it is polled. */
 static bool screenBlanked(void) { CARD16 level; BOOL on; return hasDpms && DPMSInfo(d, &level, &on) && on && level != DPMSModeOn; }
 
-/* a blank monitor needs no frames: looked at once per DPMS_POLL_SEC, and not while a fullscreen window or the screensaver pauses us anyway */
+/* A blank monitor needs no frames: check once per DPMS_POLL_SEC, and not while a fullscreen window or screensaver already pauses us. */
 static void updateBlanked(double now) {
     if (fsPaused || saverOn || now < nextDpmsT) return;
     nextDpmsT = now + DPMS_POLL_SEC;
@@ -1030,10 +1074,15 @@ static void pumpEvents(void) {
         XNextEvent(d, &ev);
         if (ev.type == PropertyNotify) {
             Atom a = ev.xproperty.atom;
-            if (ev.xproperty.window == root ? a == A[A_ACTIVE] : (a == A[A_STATE] || a == A[A_OPACITY] || a == XA_WM_CLASS || a == XA_WM_NAME || a == A[A_NETNAME])) dirtyFs = true;
-        } else if (ev.type == ConfigureNotify || ev.type == DestroyNotify) dirtyFs = true; /* the active window moved, resized or went away */
-        else if (hasRandr && ev.type == rrEvBase + RRScreenChangeNotify) { XRRUpdateConfiguration(&ev); dirtyScreen = true; }
-        else if (hasSaver && ev.type == ssEvBase + ScreenSaverNotify) {
+            bool relevant = ev.xproperty.window == root
+                ? a == A[A_ACTIVE]
+                : a == A[A_STATE] || a == A[A_OPACITY] || a == XA_WM_CLASS || a == XA_WM_NAME || a == A[A_NETNAME];
+            if (relevant) dirtyFs = true;
+        } else if (ev.type == ConfigureNotify || ev.type == DestroyNotify) {
+            dirtyFs = true; /* the active window moved, resized or went away */
+        } else if (hasRandr && ev.type == rrEvBase + RRScreenChangeNotify) {
+            XRRUpdateConfiguration(&ev); dirtyScreen = true;
+        } else if (hasSaver && ev.type == ssEvBase + ScreenSaverNotify) {
             int st = ((XScreenSaverNotifyEvent *)&ev)->state;
             bool on = st == ScreenSaverOn || st == ScreenSaverCycle;
             if (on != saverOn) info("screensaver %s", on ? "on, pausing" : "off");
@@ -1045,9 +1094,9 @@ static void pumpEvents(void) {
     }
 }
 
-/* subscribe to what wakes us up (root properties for the active window, XRandR changes, the screensaver, edits of the shader file) and probe DPMS.
-   The screensaver extension reports the server's idle timeout (and a saver client's window), which is also what xss-lock locks on; a locker started by hand
-   (i3lock from a key binding) is neither: its override-redirect window never becomes the active window, and only DPMS blanking ends the rendering behind it. */
+/* Subscribe to what wakes us up (root properties for the active window, XRandR changes, the screensaver, shader file edits) and probe DPMS.
+   The screensaver extension reports the server's idle timeout (and a saver client's window), which xss-lock also uses. A locker started by
+   hand (i3lock from a key binding) is neither: its override-redirect window is never active, so only DPMS blanking ends rendering behind it. */
 static void initEvents(void) {
     int rrErr, dpmsEv, dpmsErr, ssErr, xfErr;
     XSelectInput(d, root, PropertyChangeMask);
@@ -1055,7 +1104,7 @@ static void initEvents(void) {
     if ((hasSaver = XScreenSaverQueryExtension(d, &ssEvBase, &ssErr))) {
         XScreenSaverInfo si;
         XScreenSaverSelectInput(d, root, ScreenSaverNotifyMask);
-        saverOn = XScreenSaverQueryInfo(d, root, &si) && (si.state == ScreenSaverOn || si.state == ScreenSaverCycle); /* it may already be on when we start */
+        saverOn = XScreenSaverQueryInfo(d, root, &si) && (si.state == ScreenSaverOn || si.state == ScreenSaverCycle); /* may already be on at startup */
     }
     if ((hasXfixes = XFixesQueryExtension(d, &xfEvBase, &xfErr))) {
         XFixesSelectSelectionInput(d, root, aCM, XFixesSetSelectionOwnerNotifyMask | XFixesSelectionWindowDestroyNotifyMask | XFixesSelectionClientCloseNotifyMask);
@@ -1065,46 +1114,41 @@ static void initEvents(void) {
     hasDpms = DPMSQueryExtension(d, &dpmsEv, &dpmsErr) && DPMSCapable(d);
 }
 
-/* waiting */
+/* The single place the program sleeps: until an X event, a shader file change, a signal, or (if `until` is non-negative) that monoSec() time. */
 enum { RD_X = 1, RD_WATCH = 2, RD_SIG = 4 }; /* which fds waitEvents() found readable */
-/* The one place the program sleeps: until an X event, a shader file change, a signal or (unless `until` is negative) that monoSec() time. Frame pacing and pausing use it. */
-static int waitEvents(double until) {
-    struct pollfd pf[3] = {{ConnectionNumber(d), POLLIN, 0}, {ino, POLLIN, 0}, {sfd, POLLIN, 0}}; /* a negative fd is ignored */
-    struct timespec ts = {0}, zero = {0}, *timeout = NULL; /* NULL: no deadline */
+static int pollMask(const struct pollfd pf[3]) {
     int mask = 0;
-    /* events may already sit in Xlib's queue (read by a round trip): the fd won't wake us for them. Check the other fds with a zero timeout,
-       so a ready file watcher or signal is not missed. */
+    if (pf[0].revents) mask |= RD_X;
+    if (pf[1].revents) mask |= RD_WATCH;
+    if (pf[2].revents) mask |= RD_SIG;
+    return mask;
+}
+
+static int waitEvents(double until) {
+    struct pollfd pf[3] = {{ConnectionNumber(d), POLLIN, 0}, {ino, POLLIN, 0}, {sfd, POLLIN, 0}}; /* negative fds are ignored */
+    struct timespec ts = {0}, zero = {0}, *timeout = NULL; /* NULL: no deadline */
+    /* Events may already sit in Xlib's queue (read by a round trip), so the fd won't wake us for them. Check the other fds with a
+       zero timeout so a ready watcher or signal is not missed, and report RD_X since an event is pending. */
     if (XPending(d)) {
-        if (ppoll(pf, 3, &zero, NULL) > 0) {
-            if (pf[1].revents) mask |= RD_WATCH;
-            if (pf[2].revents) mask |= RD_SIG;
-        }
-        return mask | RD_X;
+        ppoll(pf, 3, &zero, NULL);
+        return pollMask(pf) | RD_X;
     }
     if (until >= 0) {
         double dt = until - monoSec();
         if (dt <= 0) {
-            if (ppoll(pf, 3, &zero, NULL) > 0) {
-                if (pf[0].revents) mask |= RD_X;
-                if (pf[1].revents) mask |= RD_WATCH;
-                if (pf[2].revents) mask |= RD_SIG;
-            }
-            return mask;
+            ppoll(pf, 3, &zero, NULL);
+            return pollMask(pf);
         }
-        ts = (struct timespec){.tv_sec = (time_t)dt, .tv_nsec = (long)((dt - (time_t)dt) * 1e9)}; timeout = &ts; /* ppoll, not poll: no rounding to milliseconds */
+        ts = (struct timespec){.tv_sec = (time_t)dt, .tv_nsec = (long)((dt - (time_t)dt) * 1e9)}; timeout = &ts; /* ppoll, not poll: no ms rounding */
     }
-    if (ppoll(pf, 3, timeout, NULL) > 0) {
-        if (pf[0].revents) mask |= RD_X;
-        if (pf[1].revents) mask |= RD_WATCH;
-        if (pf[2].revents) mask |= RD_SIG;
-    }
-    return mask;
+    ppoll(pf, 3, timeout, NULL);
+    return pollMask(pf);
 }
 
-/* context */
+/* ===== GL context setup ===== */
 typedef GLXContext (*CreateContextAttribsFn)(Display *, GLXFBConfig, GLXContext, Bool, const int *);
 
-/* a 3.3 core context for `cfg` if the driver offers one, else whatever it gives us; NULL on failure */
+/* A 3.3 core context for `cfg` if the driver offers one, else whatever it gives us; NULL on failure. */
 static GLXContext makeContext(GLXFBConfig cfg) {
     GLXContext c = NULL;
     CreateContextAttribsFn make = (CreateContextAttribsFn)glXGetProcAddress((const GLubyte *)"glXCreateContextAttribsARB");
@@ -1177,9 +1221,9 @@ static void initGL(void) {
     useProgram(np);
 }
 
-/* options */
-/* Every setting, once: its letter (0: a section heading, `help` is the heading), config key (NULL: command line only), argument name and help text.
-   The getopt string, the config keys and the usage text all come from this table; setOption() interprets the letters. */
+/* ===== Options and config ===== */
+/* Every setting: its letter (0: a section heading, with `help` as the heading), config key (NULL: command line only), argument name and help text.
+   The getopt string, config keys and usage text all come from this table; setOption() interprets the letters. */
 static const struct { char opt; const char *key, *arg, *help; } options[] = {
     {'f', "shader", "path", "Fragment shader (plain or Shadertoy syntax). Passing a directory randomizes .frags inside on exec"},
     {0, NULL, NULL, "Shader config"},
@@ -1201,14 +1245,24 @@ static const struct { char opt; const char *key, *arg, *help; } options[] = {
     {'h', NULL, "", "What you're just reading right now... (also --help)"},
 };
 
-/* config file */
-static char *settingSrc[128]; /* by option letter: where the setting's value came from ("-r", or "scale in chrysanth.conf"), for the range errors of checkSettings */
+/* Look up a config key's option letter, or 0 if unknown. */
+static int optionForConfigKey(const char *key) {
+    for (int i = 0; i < ARRAY_LEN(options); i++)
+        if (options[i].key && !strcmp(key, options[i].key)) return options[i].opt;
+    return 0;
+}
+
+/* Options whose values accumulate as comma-separated lists. */
+static bool isListOption(int opt) { return opt == 'k' || opt == 'K' || opt == 'B'; }
+
+/* Where each setting's value came from ("-r", or "scale in chrysanth.conf"), for checkSettings() errors. */
+static char *settingSrc[128];
 static const char *srcOf(char opt) { return settingSrc[(int)opt] ? settingSrc[(int)opt] : "setting"; }
 
 static double parseNum(const char *s, const char *opt) {
     char *end;
     double v = strtod(s, &end);
-    if (end == s || *end || !isfinite(v)) die("bad number for %s: %s", opt, s); /* "nan" and "inf" parse as numbers, too: they would freeze time or make the frame period 0 */
+    if (end == s || *end || !isfinite(v)) die("bad number for %s: %s", opt, s); /* "nan"/"inf" parse too but would freeze time or zero the frame period */
     return v;
 }
 static bool parseBool(const char *s, const char *opt) {
@@ -1217,34 +1271,34 @@ static bool parseBool(const char *s, const char *opt) {
     die("bad boolean for %s: %s (use on or off)", opt, s);
     return false;
 }
-static char *trim(char *s) { /* in place: drops blanks at both ends */
+static char *trim(char *s) { /* in place: drop blanks at both ends */
     while (*s == ' ' || *s == '\t') s++;
     char *e = s + strlen(s);
     while (e > s && strchr(" \t\r\n", e[-1])) *--e = 0;
     return s;
 }
 
-/* Cleans up a value in place: trims it, with `comment` drops a trailing `# comment`, then, with `unquote`, drops one pair of matching "" or ''. List values keep
-   their quotes: the comma separator may sit inside one. A quote opens a quoted item only at the start of the value or just after a comma, so an apostrophe
-   inside an unquoted name is just a character; a # inside quotes is part of the value. */
+/* Clean a value in place: trim it, optionally drop a trailing # comment, then optionally strip one pair of matching "" or ''. List values
+   keep their quotes, since a comma separator may sit inside one. A quote opens a quoted item only at value/item start, so an apostrophe in
+   an unquoted name is just a character; a # inside quotes is part of the value. */
 static char *clean(char *s, bool comment, bool unquote) {
     s = trim(s);
     if (comment) {
-        bool itemStart = true, afterQuote = false;
+        bool atItemStart = true, afterQuote = false;
         for (char *p = s; *p;) {
-            if (itemStart && (*p == '"' || *p == '\'')) {
+            if (atItemStart && (*p == '"' || *p == '\'')) {
                 char *close = strchr(p + 1, *p);
                 if (close) { /* skip the quoted item, # and , included */
                     p = close + 1;
-                    itemStart = false;
+                    atItemStart = false;
                     afterQuote = true;
                     continue;
                 }
                 /* an unmatched quote is just a character, so a trailing comment still strips */
             }
-            if (*p == '#' && (itemStart || afterQuote || p == s || p[-1] == ' ' || p[-1] == '\t')) { *p = 0; break; }
-            if (*p == ',') itemStart = true;
-            else if (*p != ' ' && *p != '\t') itemStart = false;
+            if (*p == '#' && (atItemStart || afterQuote || p == s || p[-1] == ' ' || p[-1] == '\t')) { *p = 0; break; }
+            if (*p == ',') atItemStart = true;
+            else if (*p != ' ' && *p != '\t') atItemStart = false;
             afterQuote = false;
             p++;
         }
@@ -1254,20 +1308,20 @@ static char *clean(char *s, bool comment, bool unquote) {
     if (unquote && n >= 2 && (s[0] == '"' || s[0] == '\'') && s[n - 1] == s[0]) { s[n - 1] = 0; s++; }
     return s;
 }
+
 static char *expandHome(const char *p) { /* ~ and ~/... in the shader path */
     const char *home = getenv("HOME");
     char *out = NULL;
-    if (!(p[0] == '~' && (p[1] == '/' || !p[1]) && home && asprintf(&out, "%s%s", home, p + 1) >= 0)) out = strdup(p);
-    if (!out) die("out of memory");
-    return out;
+    if (p[0] == '~' && (p[1] == '/' || !p[1]) && home && asprintf(&out, "%s%s", home, p + 1) >= 0) return out;
+    return dupStr(p);
 }
 
-/* Adds every non-empty item of the comma-separated list `val` (modified in place) to `l`. An item may be quoted with "" or '' to contain commas; the quotes are
-   stripped. */
+/* Add every non-empty item of comma-separated `val` (modified in place) to `l`. An item may be quoted with "" or '' to contain commas;
+   the quotes are stripped. */
 static void addCsv(StrList *l, char *val) {
     char *p = val;
     while (*p) {
-        p += strspn(p, " \t,"); /* leading blanks, and empty items */
+        p += strspn(p, " \t,"); /* leading blanks and empty items */
         if (!*p) break;
         char quote = (*p == '"' || *p == '\'') ? *p++ : 0;
         char *start = p, *end;
@@ -1281,18 +1335,18 @@ static void addCsv(StrList *l, char *val) {
             p = end;
         }
         while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--; /* trailing blanks */
-        char *tok = strndup(start, (size_t)(end - start));
-        if (!tok) die("out of memory");
+        char *tok = dupStrn(start, (size_t)(end - start));
         if (*tok) listAdd(l, tok); else free(tok);
         while (*p && *p != ',') p++; /* anything between a closing quote and the comma */
         if (*p == ',') p++;
     }
 }
 
-/* The only place settings are interpreted, from the config file or the command line (`opt` is the option letter). `val` may be modified; `what` names the setting in errors. */
+/* The only place settings are interpreted, from the config file or command line (`opt` is the option letter). `val` may be modified;
+   `what` names the setting in errors. */
 static void setOption(int opt, char *val, const char *what) {
     free(settingSrc[opt]);
-    settingSrc[opt] = strdup(what);
+    settingSrc[opt] = dupStr(what);
     switch (opt) {
     case 'f': free(shaderPath); shaderPath = expandHome(val); break;
     case 's': speed = parseNum(val, what); break;
@@ -1304,14 +1358,14 @@ static void setOption(int opt, char *val, const char *what) {
     case 'k': addCsv(&pauseExempt, val); break;
     case 'K': addCsv(&killComp, val); break;
     case 'B': addCsv(&killCompBorderless, val); break;
-    case 'C': free(compositor); compositor = strdup(val); break;
-    case 'N': free(compProc); compProc = strdup(val); break;
-    case 'W': free(wrapCmd); wrapCmd = strdup(val); break;
+    case 'C': free(compositor); compositor = dupStr(val); break;
+    case 'N': free(compProc); compProc = dupStr(val); break;
+    case 'W': free(wrapCmd); wrapCmd = dupStr(val); break;
     }
 }
 
-/* The ranges are checked once everything is read, so that a bad value in the config file can still be overridden on the command line; the messages name where the
-   value came from. (A number that is not one at all, or not finite, is refused at once by parseNum.) */
+/* Check ranges once everything is read, so a bad config value can still be overridden on the command line; messages name its source.
+   (parseNum already rejects non-numbers and non-finite values.) */
 static void checkSettings(void) {
     if (!(scale > 0 && scale <= 1)) die("%s must be in (0, 1], not %g", srcOf('r'), scale);
     if (!(fps >= FPS_MIN && fps <= FPS_MAX)) die("%s must be in [%g, %g], not %g", srcOf('F'), FPS_MIN, FPS_MAX, fps);
@@ -1319,13 +1373,14 @@ static void checkSettings(void) {
     if (!(wrapSec >= 0)) die("%s must not be negative, not %g", srcOf('T'), wrapSec);
 }
 
-/* Config file: `key = value` per line (see chrysanth.conf, README.md). Read before the command line, which overrides single values and adds to the lists. A NULL path does nothing. */
+/* Config file: `key = value` per line (see chrysanth.conf, README.md). Read before the command line, which overrides single values and
+   adds to lists. A NULL path does nothing. */
 static void loadConfig(const char *path, bool mustExist) {
     FILE *f = path ? fopen(path, "r") : NULL;
     if (!f && path && mustExist) die("%s: %s", path, strerror(errno));
     if (!f) return;
     if (!getenv("CHRYSANTH_SKIP_CONFIG_LOG")) info("config: %s", path);
-    const char *base = strrchr(path, '/'); /* the file's own name is what the messages quote: the start of a long path says nothing */
+    const char *base = strrchr(path, '/'); /* quote the file's own name: the start of a long path says nothing */
     base = base ? base + 1 : path;
     char *line = NULL; size_t cap = 0;
     for (int ln = 1; getline(&line, &cap, f) > 0; ln++) {
@@ -1334,12 +1389,9 @@ static void loadConfig(const char *path, bool mustExist) {
         if (!eq) { warn("%s:%d: expected key = value", path, ln); continue; }
         *eq = 0;
         char *key = trim(s), what[64];
-        int opt = 0;
-        for (int i = 0; i < ARRAY_LEN(options); i++)
-            if (options[i].key && !strcmp(key, options[i].key)) opt = options[i].opt;
+        int opt = optionForConfigKey(key);
         if (!opt) { warn("%s:%d: unknown key '%s'", path, ln, key); continue; }
-        bool list = opt == 'k' || opt == 'K' || opt == 'B';
-        char *val = clean(eq + 1, true, !list); /* a list keeps its quotes: a comma may be inside them */
+        char *val = clean(eq + 1, true, !isListOption(opt)); /* a list keeps its quotes: a comma may be inside them */
         if (!*val) { warn("%s:%d: empty value for '%s'", path, ln, key); continue; }
         snprintf(what, sizeof what, "%.40s in %.15s", key, base);
         if (opt == 'f' && val[0] != '/' && val[0] != '~') { /* a relative shader path is relative to the config file: a checkout works from any cwd */
@@ -1364,6 +1416,12 @@ static ssize_t exePath(char *buf, size_t size) { /* this binary's path, NUL-term
     return n;
 }
 
+/* Return `p` if it names a readable file, else free it and return NULL. */
+static char *readablePath(char *p) {
+    if (p && access(p, R_OK)) { free(p); return NULL; }
+    return p;
+}
+
 /* Default config: $XDG_CONFIG_HOME/chrysanth/chrysanth.conf (else ~/.config/chrysanth/chrysanth.conf), then
    chrysanth.conf next to the running binary (so a checkout works as it is); NULL if neither exists. */
 static char *defaultConfigPath(void) {
@@ -1371,17 +1429,18 @@ static char *defaultConfigPath(void) {
     char exe[EXE_PATH_MAX], *slash, *p = NULL;
     if (xdg && *xdg) { if (asprintf(&p, "%s/chrysanth/chrysanth.conf", xdg) < 0) p = NULL; }
     else if (home && *home) { if (asprintf(&p, "%s/.config/chrysanth/chrysanth.conf", home) < 0) p = NULL; }
-    if (p && access(p, R_OK)) { free(p); p = NULL; }
+    p = readablePath(p);
     if (!p && exePath(exe, sizeof exe) > 0 && (slash = strrchr(exe, '/'))) {
         *slash = 0;
         if (asprintf(&p, "%s/chrysanth.conf", exe) < 0) p = NULL;
-        if (p && access(p, R_OK)) { free(p); p = NULL; }
+        p = readablePath(p);
     }
     return p;
 }
 
-/* shader choice */
-/* The shader setting may name a directory: its .frag files (not hidden, regular after symlinks) are the candidates, random one first; main() uses the first that compiles. */
+/* ===== Shader selection and wrapper ===== */
+/* The shader setting may name a directory: its .frag files (not hidden, regular after symlinks) are the candidates, a random one first;
+   initGL() uses the first that compiles. */
 static void resolveShader(void) {
     struct stat st;
     if (stat(shaderPath, &st) || !S_ISDIR(st.st_mode)) { listAdd(&cands, shaderPath); return; }
@@ -1404,10 +1463,11 @@ static void resolveShader(void) {
     info("%s: %d shader%s, starting with %s", shaderPath, cands.n, cands.n == 1 ? "" : "s", cands.v[0]);
 }
 
-/* The wrapper setting: re-execute ourselves as `env <wrapper> <this binary> <same args>`, so things like DRI_PRIME=1 (or prime-run, nice -n 10, ...) are in place
-   before any GL/X work happens. CHRYSANTH_WRAPPED marks the second run, which skips this (it reads the same config and would otherwise loop). */
+/* Re-execute ourselves as `env <wrapper> <this binary> <same args>` so things like DRI_PRIME=1 (or prime-run, nice -n 10, ...) take
+   effect before any GL/X work happens. CHRYSANTH_WRAPPED marks the second run, which skips this (it reads the same config and would
+   otherwise loop). */
 static void applyWrapper(int argc, char **argv) {
-    if (getenv("CHRYSANTH_WRAPPED")) { /* the wrapper's second run: the config was already read and announced by the first */
+    if (getenv("CHRYSANTH_WRAPPED")) { /* second run: the config was already read and announced by the first */
         unsetenv("CHRYSANTH_WRAPPED");
         unsetenv("CHRYSANTH_SKIP_CONFIG_LOG");
         return;
@@ -1428,7 +1488,7 @@ static void applyWrapper(int argc, char **argv) {
     die("/bin/sh: %s", strerror(errno));
 }
 
-/* command line */
+/* ===== Command line and main ===== */
 static const struct option longOpts[] = {{"help", no_argument, NULL, 'h'}, {NULL, 0, NULL, 0}};
 
 static void usage(FILE *f, bool full) {
@@ -1450,8 +1510,8 @@ static void readSettings(int argc, char **argv) {
     for (int i = 0; i < ARRAY_LEN(options); i++)
         if (options[i].opt) o += sprintf(o, "%c%s", options[i].opt, *options[i].arg ? ":" : "");
 
-    /* the config file is read first so the command line can override it, so -c has to be found before the real option pass. -h and -q are acted on here too: the
-       "config:" notice must obey -q, and a broken config file must not get in the way of the help. */
+    /* The config file is read first so the command line can override it; find -c before the real option pass. Act on -h and -q here too:
+       the "config:" notice must obey -q, and a broken config file must not get in the way of the help. */
     const char *cfgPath = NULL;
     opterr = 0;
     for (int c; (c = getopt_long(argc, argv, optString, longOpts, NULL)) != -1;) {
@@ -1475,7 +1535,7 @@ static void readSettings(int argc, char **argv) {
     if (!shaderPath) { usage(stderr, false); exit(1); }
 }
 
-/* main */
+/* Entry point. */
 int main(int argc, char **argv) {
     readSettings(argc, argv);
     applyWrapper(argc, argv);
@@ -1513,19 +1573,26 @@ int main(int argc, char **argv) {
         updateComposited(now);
         updateCompositor(now);
         bool compPending = compStopPending || compStartPending;
-        /* paused: block until an X event, a file change or a signal (blank: also the next DPMS check; compositor: its next poll); the first frame after is due at once */
+        /* Paused: block until an X event, a file change or a signal; blanking also wakes for the next DPMS check, and a pending compositor
+           operation for its next poll. The first frame after a pause is due at once. */
         if (fsPaused || saverOn || blanked) {
             lastNow = -1; nextT = 0;
-            ready = waitEvents(compPending ? nextCompPoll : (fsPaused || saverOn) ? -1 : nextDpmsT);
+            double wake = -1;
+            if (compPending) wake = nextCompPoll;
+            else if (!fsPaused && !saverOn) wake = nextDpmsT;
+            ready = waitEvents(wake);
             continue;
         }
-        /* a static shader has nothing left to do: sleep until something changes the surface or the program */
+        /* A static shader has nothing left to do: sleep until something changes the surface or the program. */
         if (dynKind == DYN_NONE && S.announced && !needRender) {
             lastNow = -1; nextT = 0;
-            ready = waitEvents(compPending ? nextCompPoll : !hasXfixes ? nextCompCheck : -1);
+            double wake = -1;
+            if (compPending) wake = nextCompPoll;
+            else if (!hasXfixes) wake = nextCompCheck;
+            ready = waitEvents(wake);
             continue;
         }
-        /* not due yet: sleep, but wake for events and reloads */
+        /* Not due yet: sleep, but wake for events, reloads and checks. */
         if (now < nextT) {
             double wake = nextT;
             if (compPending && nextCompPoll < wake) wake = nextCompPoll;
