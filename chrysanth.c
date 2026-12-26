@@ -1,14 +1,12 @@
 /* ~>[^=-| chrysanth.c >-***<> */
-/* X11 shader render wallpaper
+/* X11 shader wallpaper renderer.
  *
- * The shader renders directly into the X11 root background's GLX pixmap.
- * Rendering pauses while an opaque fullscreen/maximized window covers the
- * root, while the X screensaver is on, and while DPMS has the monitor blanked.
+ * Renders into the root window's GLX pixmap. Pauses while an opaque
+ * fullscreen/maximized window covers the root, the screensaver is on, or
+ * DPMS blanks the monitor.
  *
- * Layout (in file order): constants and state, process/X11 helpers, shaders,
- * surface and rendering, root wallpaper, window rules, compositor control,
- * events and waiting, GL setup, options/config, shader selection/wrapper,
- * command line and main loop.
+ * Sections in file order: settings, state, helpers, shaders, rendering,
+ * wallpaper, window rules, compositor, events, GL, options, wrapper, main.
  */
 
 #define _GNU_SOURCE
@@ -46,10 +44,9 @@
 #include <GL/gl.h>
 #include <GL/glx.h>
 
-/* Diagnostics go to stderr with a "chrysanth: " prefix. warn() reports
- * failures, info() reports routine activity and is silenced by -q, and die()
- * reports a fatal error and exits with status 1. warn() carries the printf
- * format check; info() and die() inherit it through their expansions. */
+/* Diagnostics to stderr with a "chrysanth: " prefix. warn() reports failures;
+ * info() is silenced by -q; die() exits with status 1. warn() is printf-checked,
+ * and info()/die() inherit the check through their macro expansions. */
 static bool quiet; /* -q */
 static void __attribute__((format(printf, 1, 2))) warn(const char *fmt, ...) {
     va_list ap;
