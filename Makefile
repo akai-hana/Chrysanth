@@ -1,5 +1,6 @@
 CC ?= cc
 CFLAGS ?= -O3 -flto -Wall -Wextra -std=c11
+SAN_FLAGS ?= -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -Wall -Wextra -std=c11
 LDLIBS = -lX11 -lXrandr -lXext -lXfixes -lXss -lGL -lm
 
 PREFIX ?= /usr/local
@@ -7,15 +8,21 @@ BINDIR ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share/chrysanth
 CONFIG_DIR ?= $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/chrysanth
 
-.PHONY: all clean install install-config uninstall test
+.PHONY: all clean install install-config uninstall test test-sanitize
 
 all: chrysanth
 
 chrysanth: chrysanth.c
 	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS)
 
+tests/unit: tests/unit.c chrysanth.c
+	$(CC) $(CFLAGS) -o $@ tests/unit.c $(LDLIBS)
+
+tests/x11-helper: tests/x11-helper.c
+	$(CC) $(CFLAGS) -o $@ $< -lX11
+
 clean:
-	rm -f chrysanth
+	rm -f chrysanth chrysanth-sanitize tests/unit tests/unit-sanitize tests/x11-helper
 
 install: chrysanth
 	install -Dm755 chrysanth "$(DESTDIR)$(BINDIR)/chrysanth"
@@ -38,5 +45,16 @@ uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/chrysanth" "$(DESTDIR)$(DATADIR)/chrysanth.conf"
 	rm -rf "$(DESTDIR)$(DATADIR)/shaders"
 
-test: chrysanth
+test: chrysanth tests/unit tests/x11-helper
+	./tests/unit
 	sh tests/smoke.sh
+
+chrysanth-sanitize: chrysanth.c
+	$(CC) $(SAN_FLAGS) -o $@ $< $(LDLIBS)
+
+tests/unit-sanitize: tests/unit.c chrysanth.c
+	$(CC) $(SAN_FLAGS) -o $@ tests/unit.c $(LDLIBS)
+
+test-sanitize: chrysanth-sanitize tests/unit-sanitize tests/x11-helper
+	ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ./tests/unit-sanitize
+	ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 CHRYSANTH_BIN="$(CURDIR)/chrysanth-sanitize" sh tests/smoke.sh

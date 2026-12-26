@@ -12,8 +12,10 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libx11-dev libxrandr-dev libxext-dev libxfixes-dev libxss-dev libgl1-mesa-dev xvfb xauth
+          sudo apt-get install -y build-essential libx11-dev libxrandr-dev libxext-dev libxfixes-dev libxss-dev libgl1-mesa-dev xvfb xauth xserver-xephyr x11-utils x11-xserver-utils
       - name: Build
         run: make
       - name: Test
-        run: xvfb-run -a -s "-screen 0 640x480x24 +extension GLX +extension RANDR" make test
+        run: xvfb-run -a -s "-screen 0 640x480x24 +extension GLX +extension RANDR" env CHRYSANTH_TEST_X=1 make test
+      - name: Test with sanitizers
+        run: xvfb-run -a -s "-screen 0 640x480x24 +extension GLX +extension RANDR" env CHRYSANTH_TEST_X=1 make test-sanitize

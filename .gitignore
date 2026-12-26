@@ -1,2 +1,6 @@
-# binary
+# binaries
 /chrysanth
+/chrysanth-sanitize
+/tests/unit
+/tests/unit-sanitize
+/tests/x11-helper

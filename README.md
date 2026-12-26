@@ -56,7 +56,7 @@ It renders directly to the X11 root window pixmap, so rendering stays entirely o
 
 ## Build
 
-On Debian/Ubuntu, the build dependencies are `build-essential libx11-dev libxrandr-dev libxext-dev libxfixes-dev libxss-dev libgl1-mesa-dev`.
+On Debian/Ubuntu, the build dependencies are `build-essential libx11-dev libxrandr-dev libxext-dev libxfixes-dev libxss-dev libgl1-mesa-dev`. Tests also use `xserver-xephyr`, `x11-utils`, and `x11-xserver-utils`.
 
 ```sh
 # Download
@@ -70,8 +70,11 @@ make
 sudo make install # binary to /usr/local/bin, example config and shaders to /usr/local/share/chrysanth
 make install PREFIX=$HOME/.local # the same, without root
 make install-config # config and shaders to ~/.config/chrysanth/ (set `shader` there)
-make test # smoke tests; also renders when DISPLAY is set
+make test # unit and smoke tests; set CHRYSANTH_TEST_X=1 for X integration tests
+make test-sanitize # same tests under AddressSanitizer and UndefinedBehaviorSanitizer
 ```
+
+`make test` never uses the current desktop for X integration tests: with `CHRYSANTH_TEST_X=1` it runs them in a nested Xephyr display and skips them if one cannot start. For a headless run, start a parent server first: `CHRYSANTH_TEST_X=1 xvfb-run -a -s "-screen 0 640x480x24 +extension GLX +extension RANDR" make test`.
 
 `make install` does not set up your own config: Chrysanth does not look for one in `/usr/local/share/chrysanth`. Run `make install-config` too.
 
@@ -120,7 +123,7 @@ fps = 30
 
 Chrysanth looks for `chrysanth.conf` in `$XDG_CONFIG_HOME/chrysanth/` (by default `~/.config/chrysanth/`), then next to the binary, so a cloned repo can be self-contained. Relative shader paths in the config are resolved against the config file's directory; paths given on the command line are relative to the current directory.
 
-You can also point to a config file with `chrysanth -c file.conf`.
+You can also point to a config file with `chrysanth -c file.conf`. Explicit config paths must name a readable regular file; unreadable or non-regular default candidates are skipped instead.
 
 Command-line options override the config file, except window rule lists, which are added to it.
 
@@ -137,8 +140,8 @@ Command-line options override the config file, except window rule lists, which a
 | `-k` | `fullscreen_pause_exceptions` | Windows that do not pause rendering |
 | `-K` | `fullscreen_kill_compositor` | Fullscreen windows that stop the compositor |
 | `-B` | `fullscreen_kill_compositor_borderless` | Borderless games that stop the compositor |
-| `-C` | `compositor` | Command that starts the compositor |
-| `-N` | `compositor_process` | Compositor process name, if it cannot be guessed from `-C` (default `picom`) |
+| `-C` | `compositor` | Command that starts and restarts the compositor |
+| `-N` | `compositor_process` | Compositor process name; needed when `-C` uses a shell or a command it cannot safely parse (default `picom`) |
 | `-W` | `wrapper` | Run Chrysanth under `env`, for example `DRI_PRIME=1` |
 | `-c` | | Config file to use |
 | `-q` | | Print only warnings and errors |
@@ -163,6 +166,8 @@ Rendering also pauses while the X screensaver is on or DPMS has blanked the moni
 `-K` and `-B` take priority over `-k`. Lists are comma-separated, and `*` and `?` work as wildcards.
 
 `-B` is for games that run in borderless mode: a plain window sized to the screen, without `_NET_WM_STATE_FULLSCREEN` (osu!lazer's default). It applies only to the windows you list, including when they are merely maximized.
+
+If `-C` uses a shell, shell syntax or expansions, or an unknown wrapper option, Chrysanth refuses to guess the process name and warns; name it with `-N` instead.
 
 The compositor is restarted once the window that stopped it no longer meets the condition or loses focus.
 
